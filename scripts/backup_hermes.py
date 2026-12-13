@@ -257,6 +257,9 @@ TRANSIENT = (
     ("**/.dispatcher.lock", _LIVE_FILE),
     # Punto 12 (2026-10-16): lock de la boveda, lo sostiene un proceso vivo.
     ("**/vault/.vault.lock", _LIVE_FILE),
+    # 2026-12-13, con el visto de David: candados de 0 bytes que sostienen los
+    # provider-plugins vivos desde que arranca el gateway (owned-*/owner.lock).
+    ("**/provider-plugins/owned-*/owner.lock", _LIVE_FILE),
     # Carpeta vacia (0 archivos) con ACL solo SYSTEM/Administrators: el usuario
     # no puede listarla y no hay nada que copiar; no cuenta como "sin leer".
     ("pending_messages", "carpeta vacia sin permiso de listado (0 archivos)"),
