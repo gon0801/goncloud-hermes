@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import backup_hermes  # noqa: E402
 
 TODAY = datetime.date(2026, 10, 15)
-ARCHIVE = "hermes-backup-20261015.tar.gz"
+ARCHIVE = "hermes-backup-20261015.tar"
 
 FAKE_SSH = textwrap.dedent(
     """

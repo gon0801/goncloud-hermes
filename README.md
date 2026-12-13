@@ -55,15 +55,15 @@ Rollback: vuelve a una revision anterior del repo y reaplica `configure_team.py 
 
 ## Respaldo y reinstalacion
 
-`scripts/backup_hermes.py` respalda todo lo necesario para reinstalar Hermes en otra PC. Corre cada dia a las 03:00 como trabajo `no_agent` del director y deja `hermes-backup-YYYYMMDD.tar.gz` en dos lugares: `%LOCALAPPDATA%\hermes-respaldo\` (los 2 mas nuevos) y gonserver `/mnt/data/backups/hermes/` (los 2 mas nuevos, receptor `recibe-respaldo hermes`). Si todo sale bien no imprime nada y el cron no manda mensaje. Si algo falla imprime una sola linea `ERROR respaldo Hermes: ...`, sale con 1 y el cron la entrega por Telegram. Si la corrida no llega a imprimir nada (la PC apagada o el cron muerto), lo detecta gonserver: `vigila-respaldos` avisa si el ultimo tiene mas de 36 h o pesa menos de la mitad que el anterior.
+`scripts/backup_hermes.py` respalda todo lo necesario para reinstalar Hermes en otra PC. Corre cada dia a las 03:00 como trabajo `no_agent` del director y deja `hermes-backup-YYYYMMDD.tar` en dos lugares: `%LOCALAPPDATA%\hermes-respaldo\` (los 2 mas nuevos) y gonserver `/mnt/data/backups/hermes/` (los 2 mas nuevos, receptor `recibe-respaldo hermes`). El tar va sin comprimir (desde el 2026-12-13): restic copia esa carpeta a OneDrive y B2, y sobre bytes sin comprimir solo guarda los trozos que cambiaron, mientras que un `.tar.gz` cambia entero cada dia y costaba una copia completa diaria. La poda local se lleva tambien los `.tar.gz` del formato viejo. Si todo sale bien no imprime nada y el cron no manda mensaje. Si algo falla imprime una sola linea `ERROR respaldo Hermes: ...`, sale con 1 y el cron la entrega por Telegram. Si la corrida no llega a imprimir nada (la PC apagada o el cron muerto), lo detecta gonserver: `vigila-respaldos` avisa si el ultimo tiene mas de 36 h o pesa menos de la mitad que el anterior.
 
 Que entra. Todo el home `%LOCALAPPDATA%\hermes` (los perfiles, `config.yaml`, `.env`, `auth.json`, `subscription-router.env`, `kanban.db`, memorias, skills, crons, `backup-key`) menos lo que el instalador o el uso recrean: `hermes-agent`, `tools`, `installs`, `node`, `bin`, caches, `lsp`, logs, copias viejas (`backups`, `recovery-backups`, `state-snapshots`), los candados conocidos (`auth.lock` y los de la base del enrutador) y los pids. Tampoco entra el `.git` de `profiles\claw\plugins\jev`: su indice lo bloquea un proceso vivo y el plugin se reclona desde su remoto al reinstalar (paso 7 de "Reinstalar en una PC nueva"). Cada `profiles\<nombre>\` es un home completo y omite lo mismo. De `%USERPROFILE%` entra una lista cerrada: de cada CLI del enrutador (`.claude`, `.codex`, `.grok`, `.kimi`, `.kimi-code`, `.config\opencode`, `.local\share\opencode`) solo sus archivos sueltos de hasta 1 MB (login y ajustes, como `auth.json`, `config.toml`, `.credentials.json`, `settings.json`, `AGENTS.md`) y las carpetas que escribe el dueno (`skills`, `hooks`, `agents`, `rules`, `prompts`, `commands`, `memories`, `credentials` y parecidas); ademas `.claude.json`, `.claude\plugins\known_marketplaces.json`, `AppData\Roaming\himalaya`, `.gitconfig` y `.ssh`. Quedan fuera los paquetes, los plugins (se reinstalan desde la configuracion), caches, sesiones e historiales, temporales, logs, `*.log` y `*.bak*`. Un tope protege el tamano para que una cache nueva no infle el respaldo en silencio: un archivo del perfil de usuario de mas de 20 MB queda fuera, y si el perfil de usuario suma mas de 200 MB entra igual; en los dos casos la corrida sube el archivo y termina en ERROR nombrando la ruta. La solucion es agregar una regla. La tabla `RULES` del script es la lista completa con la razon de cada omision, y el `manifest.json` del archivo repite que se omitio y por que. Cada SQLite (reconocido por su encabezado, no por la extension) se copia con la API de backup en linea, asi que entra lo que todavia esta en el WAL, y la copia debe pasar `integrity_check` o el respaldo aborta sin subir nada. Un archivo o carpeta que no se pudo leer tambien termina en ERROR, despues de subir lo demas. Solo se perdona lo que retiene un proceso vivo (sockets, `*.guard`, temporales, `.sqlite-maintenance.lock` y la salida de un cron escrita hace menos de 60 s), que el manifiesto anota como omitido. El login de Muse vive dentro de WSL y no entra.
 
 El archivo lleva credenciales en claro: solo vive en la PC y en gonserver, nunca en Git ni en otro servidor.
 
-La subida usa la llave existente `%LOCALAPPDATA%\hermes\backup-key` (`id_ed25519` y `known_hosts`) contra `clawbackup@10.13.13.1`, cuyo comando forzado recibe el archivo y devuelve su sha256; el script lo compara con el local y reintenta hasta 3 veces. Una subida fallida deja la copia local y la nombra en la linea de error. Hermes corta un script `no_agent` a los 3600 s, asi que el respaldo revisa el reloj antes de cada archivo que junta, escribe o sube y se detiene solo a los 3300 s (`--budget`) para que la linea de error llegue. Al empezar borra lo que dejo una corrida cortada a la mitad (`hermes-backup-*.tar.gz.tmp` y carpetas `.trabajo-*`). Si el archivo crece hasta no caber, sube `cron.script_timeout_seconds` y `--budget` juntos.
+La subida usa la llave existente `%LOCALAPPDATA%\hermes\backup-key` (`id_ed25519` y `known_hosts`) contra `clawbackup@10.13.13.1`, cuyo comando forzado recibe el archivo y devuelve su sha256; el script lo compara con el local y reintenta hasta 3 veces. Una subida fallida deja la copia local y la nombra en la linea de error. Hermes corta un script `no_agent` a los 3600 s, asi que el respaldo revisa el reloj antes de cada archivo que junta, escribe o sube y se detiene solo a los 3300 s (`--budget`) para que la linea de error llegue. Al empezar borra lo que dejo una corrida cortada a la mitad (`hermes-backup-*.tmp` y carpetas `.trabajo-*`). Si el archivo crece hasta no caber, sube `cron.script_timeout_seconds` y `--budget` juntos.
 
-`configure_team.py` instala el script en `profiles\claw\scripts`. El cron diario reemplaza al semanal `respaldo-semanal-claw` (`backup-claw.sh`, que solo copiaba el perfil claw). Antes de crearlo, el receptor de gonserver debe aceptar la familia `hermes`: el viejo solo acepta nombres `claw-backup-*` y la subida fallaria con "nombre invalido".
+`configure_team.py` instala el script en `profiles\claw\scripts`. El cron diario reemplaza al semanal `respaldo-semanal-claw` (`backup-claw.sh`, que solo copiaba el perfil claw). Antes de crearlo, el receptor de gonserver debe aceptar la familia `hermes` con el nombre `.tar`: uno que solo acepte `claw-backup-*` rechaza la subida con "nombre invalido", y uno que valide el archivo con `gzip -t` la rechaza con "archivo corrupto o incompleto".
 
 ```powershell
 hermes -p claw cron list                  # anota el id de respaldo-semanal-claw
@@ -79,7 +79,7 @@ Cuando la primera corrida termine sin ERROR y el archivo aparezca en gonserver, 
 `scripts/restore_hermes_check.py` extrae un archivo en una carpeta temporal nueva y comprueba que coincide con su manifiesto (tamano y sha256 de cada archivo), corre `integrity_check` en cada SQLite, lee cada `config.yaml` y cada `.env` sin repetir sus valores, exige `home\.env`, `home\config.yaml`, `home\auth.json`, `home\kanban.db`, `home\backup-key\id_ed25519` y el `config.yaml` de cada perfil, falla si el respaldo anoto algun archivo sin leer, e imprime `OK restauracion de prueba ...: N perfiles, N crons, N bases, N archivos` o `ERROR ...` con salida 1. Nunca toca el home vivo y borra el temporal al terminar. El respaldo y el simulacro abren cada archivo con el prefijo `\\?\` de Windows, asi que una ruta de mas de 260 caracteres ya no falla; `--workdir` sigue disponible para elegir donde va el temporal.
 
 ```powershell
-& $python scripts/restore_hermes_check.py C:\r\hermes-backup-20261015.tar.gz
+& $python scripts/restore_hermes_check.py C:\r\hermes-backup-20261015.tar
 ```
 
 ### Reinstalar en una PC nueva
@@ -93,7 +93,7 @@ Cuando la primera corrida termine sin ERROR y el archivo aparezca en gonserver, 
 
    ```powershell
    mkdir C:\r
-   scp <admin>@10.13.13.1:/mnt/data/backups/hermes/hermes-backup-YYYYMMDD.tar.gz C:\r\
+   scp <admin>@10.13.13.1:/mnt/data/backups/hermes/hermes-backup-YYYYMMDD.tar C:\r\
    ```
 
    Si la PC vieja sigue viva, sirve tambien su copia de `%LOCALAPPDATA%\hermes-respaldo\`.
@@ -101,7 +101,7 @@ Cuando la primera corrida termine sin ERROR y el archivo aparezca en gonserver, 
 6. Con el gateway detenido, pon los archivos en su lugar y borra los `-wal` y `-shm` que dejo la instalacion nueva. El respaldo no trae ninguno (su contenido va dentro de la copia de cada base); uno que quede junto a una base restaurada se aplicaria sobre ella y la corromperia.
 
    ```powershell
-   mkdir C:\r\x; tar -xzf C:\r\hermes-backup-YYYYMMDD.tar.gz -C C:\r\x
+   mkdir C:\r\x; tar -xf C:\r\hermes-backup-YYYYMMDD.tar -C C:\r\x
    robocopy C:\r\x\home "$env:LOCALAPPDATA\hermes" /E
    robocopy C:\r\x\user "$env:USERPROFILE" /E
    Get-ChildItem "$env:LOCALAPPDATA\hermes" -Recurse -File -Include *-wal,*-shm | Remove-Item

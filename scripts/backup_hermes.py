@@ -1,10 +1,12 @@
 """Respaldo completo de Hermes para reinstalar en otra PC.
 
 Empaqueta el home de Hermes (menos lo que reinstalar recrea) y los logins de
-las CLIs del enrutador en hermes-backup-YYYYMMDD.tar.gz, lo sube a gonserver
-y conserva los 2 archivos locales mas nuevos. Si todo sale bien no imprime
-nada; si algo falla imprime una sola linea "ERROR ..." y sale con 1, y el cron
-de Hermes entrega esa linea al propietario por Telegram.
+las CLIs del enrutador en hermes-backup-YYYYMMDD.tar, lo sube a gonserver y
+conserva los 2 archivos locales mas nuevos. El tar va sin comprimir: restic
+respalda esa carpeta a la nube y solo guarda los trozos nuevos, y gzip
+reescribe el archivo entero cuando cambia un byte. Si todo sale bien no
+imprime nada; si algo falla imprime una sola linea "ERROR ..." y sale con 1,
+y el cron de Hermes entrega esa linea al propietario por Telegram.
 """
 
 from __future__ import annotations
@@ -29,7 +31,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 
 SQLITE_HEADER = b"SQLite format 3\x00"
-ARCHIVE_PATTERN = re.compile(r"^hermes-backup-\d{8}\.tar\.gz$")
+# El .tar.gz sigue aqui para que la poda local se lleve los del formato viejo.
+ARCHIVE_PATTERN = re.compile(r"^hermes-backup-(\d{8})\.tar(\.gz)?$")
 MANIFEST = "manifest.json"
 LOCAL_KEEP = 2
 UPLOAD_ATTEMPTS = 3
@@ -515,11 +518,16 @@ def _add(tar, arcname, spool, size, mtime):
 
 
 def write_archive(selection, destination, meta, work, deadline):
-    """Write the archive atomically and return its manifest."""
+    """Write the archive atomically and return its manifest.
+
+    Uncompressed ("w", not "w:gz"): restic copies this folder to the cloud and
+    only stores the chunks it has not seen, so an unchanged file costs nothing
+    a second time. Gzip rewrites every byte after the first change.
+    """
     files = []
     partial = destination.with_name(destination.name + ".tmp")
     try:
-        with tarfile.open(partial, "w:gz", compresslevel=6) as tar:
+        with tarfile.open(partial, "w") as tar:
             for number, item in enumerate(selection.items):
                 deadline.check(f"escribiendo {item.arcname}")
                 if item.sqlite:
@@ -572,10 +580,16 @@ def write_archive(selection, destination, meta, work, deadline):
     return manifest
 
 
+def _by_day(path):
+    """Order key: the day, and within a day the .tar over a leftover .tar.gz."""
+    day, compressed = ARCHIVE_PATTERN.match(path.name).groups()
+    return day, not compressed
+
+
 def prune(out_dir, keep=LOCAL_KEEP):
     archives = sorted(
         (path for path in out_dir.iterdir() if ARCHIVE_PATTERN.match(path.name)),
-        key=lambda path: path.name,
+        key=_by_day,
         reverse=True,
     )
     for old in archives[keep:]:
@@ -682,7 +696,7 @@ class Settings:
 
 def remove_leftovers(out_dir):
     """What a run killed mid-write left behind; a new run never resumes it."""
-    for path in out_dir.glob("hermes-backup-*.tar.gz.tmp"):
+    for path in out_dir.glob("hermes-backup-*.tmp"):
         path.unlink(missing_ok=True)
     for path in out_dir.glob(".trabajo-*"):
         if path.is_dir():
@@ -698,7 +712,7 @@ def run(settings):
     out_dir = settings.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     remove_leftovers(out_dir)
-    archive = out_dir / f"hermes-backup-{today:%Y%m%d}.tar.gz"
+    archive = out_dir / f"hermes-backup-{today:%Y%m%d}.tar"
     roots = {"home": settings.home, "user": settings.user_home}
     selection = collect(roots, deadline, avoid=[out_dir])
     meta = {

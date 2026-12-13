@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import hashlib
 import io
 import json
@@ -44,7 +45,7 @@ def rewrite(archive, changes):
                 size=len(data), sha256=hashlib.sha256(data).hexdigest()
             )
     contents["manifest.json"] = json.dumps(manifest).encode()
-    with tarfile.open(archive, "w:gz") as tar:
+    with tarfile.open(archive, "w") as tar:
         for name, data in contents.items():
             info = tarfile.TarInfo(name)
             info.size = len(data)
@@ -66,11 +67,11 @@ class RestoreDrillTest(unittest.TestCase):
         code, line = run_main(settings(self.home, self.user, self.base, receiver))
         self.assertEqual(code, 0, line)
 
-    def drill(self):
+    def drill(self, archive=None):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = restore_hermes_check.main(
-                [str(self.archive), "--workdir", str(self.workdir)]
+                [str(archive or self.archive), "--workdir", str(self.workdir)]
             )
         return code, out.getvalue()
 
@@ -85,6 +86,22 @@ class RestoreDrillTest(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertEqual(list(self.workdir.iterdir()), [])
+
+    def test_the_drill_still_reads_an_archive_of_the_old_gzip_format(self):
+        """gonserver and restic keep .tar.gz copies, and the drill reads them."""
+        self.backup()
+        viejo = self.archive.with_name("hermes-backup-20261014.tar.gz")
+        with gzip.open(viejo, "wb") as salida:
+            salida.write(self.archive.read_bytes())
+
+        code, line = self.drill(viejo)
+
+        self.assertEqual(
+            line,
+            f"OK restauracion de prueba {viejo.name}: "
+            "2 perfiles, 3 crons, 2 bases, 18 archivos\n",
+        )
+        self.assertEqual(code, 0)
 
     def test_a_file_that_differs_from_the_manifest_is_named(self):
         self.backup()
@@ -223,7 +240,7 @@ class RestoreDrillTest(unittest.TestCase):
 
     def test_an_entry_that_escapes_the_temp_dir_stops_the_drill(self):
         self.archive.parent.mkdir(parents=True)
-        with tarfile.open(self.archive, "w:gz") as tar:
+        with tarfile.open(self.archive, "w") as tar:
             info = tarfile.TarInfo("../fuera.txt")
             info.size = 1
             tar.addfile(info, io.BytesIO(b"x"))
@@ -240,7 +257,7 @@ class RestoreDrillTest(unittest.TestCase):
 
     def test_a_backslash_entry_that_would_climb_out_on_windows_stops_the_drill(self):
         self.archive.parent.mkdir(parents=True)
-        with tarfile.open(self.archive, "w:gz") as tar:
+        with tarfile.open(self.archive, "w") as tar:
             info = tarfile.TarInfo("..\\fuera.txt")
             info.size = 1
             tar.addfile(info, io.BytesIO(b"x"))
@@ -262,7 +279,7 @@ class RestoreDrillTest(unittest.TestCase):
         target.mkdir()
         (target / "atajo").symlink_to(self.base, target_is_directory=True)
         self.archive.parent.mkdir(parents=True)
-        with tarfile.open(self.archive, "w:gz") as tar:
+        with tarfile.open(self.archive, "w") as tar:
             info = tarfile.TarInfo("atajo/fuera.txt")
             info.size = 1
             tar.addfile(info, io.BytesIO(b"x"))

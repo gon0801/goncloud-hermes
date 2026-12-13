@@ -1,6 +1,6 @@
 """Simulacro de restauracion de un respaldo de Hermes.
 
-Extrae hermes-backup-YYYYMMDD.tar.gz en una carpeta temporal nueva, comprueba
+Extrae hermes-backup-YYYYMMDD.tar en una carpeta temporal nueva, comprueba
 el manifiesto (tamano y sha256 de cada archivo), corre integrity_check en cada
 SQLite, lee cada config.yaml y cada .env, y cuenta perfiles, crons y bases.
 Nunca toca el home vivo. Imprime una linea "OK ..." o "ERROR ..." con salida 1.
