@@ -490,6 +490,21 @@ class ManagedReloadTests(unittest.TestCase):
         self.assertIn("base hash changed", failure)
         self.assertEqual(fake.calls, ["config.get", "config.patch"])
 
+    def test_a_change_outside_the_model_paths_reaches_no_cli_argument(self):
+        fake = ManagedFake(CONFIG)
+
+        def also_a_credential(live):
+            touched = copy.deepcopy(live)
+            touched["models"]["providers"]["xai"]["apiKey"] = "la llave de alguien"
+            return touched
+
+        problem = fake.gateway().write_change(also_a_credential)
+
+        self.assertEqual(
+            problem, "el cambio excede las rutas de modelos de recarga en caliente"
+        )
+        self.assertEqual(fake.calls, ["config.get"])
+
     def test_promotes_a_codex_ref_a_redacted_view_would_hide(self):
         config = with_codex_chain(CONFIG)
         fake = ManagedFake(config)
