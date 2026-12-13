@@ -12,9 +12,12 @@ gateway grants (``gateway suspend``) only when no run is in flight.
 
     python3 claw_autoupdate.py [--openclaw PATH] [--config PATH] [--state PATH] [--to CHAT] [--dry-run]
 
-The legacy mode reads the live config from its file (``--config``, default
-``~/.openclaw/openclaw.json``), never ``gateway call config.get``: that call
-fails while the runner holds the gateway's suspension.
+Both modes read the live config from its file (``--config``, default
+``~/.openclaw/openclaw.json``), never from ``gateway call config.get``: that
+call fails while the runner holds the gateway's suspension, and its
+``sourceConfig`` is a redacted view of the resolved config that leaves out
+settings this runner reads. Managed mode asks it only which revision a patch
+must name.
 
 It is two files on the host: this one and ``model_lines.py`` beside it.
 """
@@ -716,6 +719,22 @@ class ManagedGateway(Gateway):
     """Use the running gateway's revision-checked model hot reload (2026.11)."""
 
     def snapshot(self):
+        """``(the live config, the revision a patch must name)``.
+
+        The config comes from its file, never from the answer's
+        ``sourceConfig``: that is a redacted view of the resolved config, and
+        2026.12 leaves out of it what this runner reads and writes
+        (``modelPolicy.allow``, each chain's per-model ``agentRuntime`` and
+        ``params``, a custom provider's rows). Staging against that view adds
+        no allowlist entry, the probe takes the generic route instead of the
+        agent that owns the model's runtime, and every array the patch carries
+        is one the view may have cut entries from.
+
+        The answer still says which file the gateway reads, that its revision
+        parses, and which revision to patch against. The file is read after
+        that answer, so a write that lands in between makes the patch name a
+        revision that is no longer the file's and the gateway refuses it.
+        """
         reply = self.run(
             [self.openclaw, "gateway", "call", "config.get", "--json"], READ_TIMEOUT
         )
@@ -724,7 +743,7 @@ class ManagedGateway(Gateway):
             raise RuntimeError("no hay una revision valida en config.get")
         if Path(doc["path"]).resolve() != self.config_path.resolve():
             raise RuntimeError("config.get pertenece a otro archivo")
-        return doc["sourceConfig"], doc["hash"]
+        return super().config(), doc["hash"]
 
     def config(self):
         return self.snapshot()[0]

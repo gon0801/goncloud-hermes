@@ -330,39 +330,200 @@ class UndoneTests(unittest.TestCase):
         )
 
 
+def redacted_view(config):
+    """What ``config.get`` answers with (live, 2026-12-13): the resolved runtime
+    config, redacted, without the authored settings this runner reads and
+    writes. It keeps every chain, drops ``modelPolicy``, keeps only the
+    ``alias`` of each per-model setting (so no ``agentRuntime`` and no
+    ``params.thinking``) and drops a custom provider's rows.
+    """
+    view = copy.deepcopy(config)
+    agents = view["agents"]
+    agents["defaults"].pop("modelPolicy", None)
+    for entry in (agents["defaults"], *agents.get("entries", {}).values()):
+        settings = entry.get("models")
+        if settings is not None:
+            entry["models"] = {
+                ref: {"alias": one["alias"]}
+                for ref, one in settings.items()
+                if "alias" in one
+            }
+    for provider in (view.get("models") or {}).get("providers", {}).values():
+        provider.pop("models", None)
+    return view
+
+
+class ManagedFake:
+    """The gateway in ``--managed-hot-reload``, as 2026.12 behaves.
+
+    ``config.get`` names the config file and answers a redacted view of the
+    resolved config; ``config.patch`` applies a patch to that file only while
+    ``baseHash`` is still its revision, and refuses one that would drop an
+    array entry it did not list; an agent turn refuses a model the live
+    ``modelPolicy.allow`` does not carry, with the message the live gateway
+    gave (2026-12-12).
+    """
+
+    def __init__(self, config, answers=None):
+        handle, name = tempfile.mkstemp(suffix=".json", dir=CONFIG_DIR.name)
+        os.close(handle)
+        self.path = Path(name)
+        self.revisions = 0
+        self.write(config)
+        self.answers = answers or {}
+        self.calls = []
+
+    @property
+    def config(self):
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    @property
+    def revision(self):
+        return f"r{self.revisions}"
+
+    def write(self, config):
+        self.path.write_text(json.dumps(config), encoding="utf-8")
+        self.revisions += 1
+
+    def patch(self, params):
+        if params["baseHash"] != self.revision:
+            return Ran(1, "", "base hash changed")
+        patch = json.loads(params["raw"])
+        for path in array_drops(self.config, patch):
+            if path not in (params.get("replacePaths") or []):
+                return Ran(1, "", f"Refusing to replace {path}; it would drop entries")
+        self.write(merged(self.config, patch))
+        return Ran(0, "{}", "")
+
+    def infer(self, argv):
+        """A provider the config carries no auth for has no generic route: on
+        the Mini only a Codex agent runs ``openai`` (live, 2026-12-13)."""
+        provider = argv[argv.index("--model") + 1].partition("/")[0]
+        if provider not in ((self.config.get("models") or {}).get("providers") or {}):
+            message = (
+                "No route-compatible authentication source is configured for"
+                f" {provider}."
+            )
+            return Ran(1, json.dumps({"ok": False, "error": {"message": message}}), "")
+        return infer("OK")
+
+    def agent(self, argv):
+        ref = argv[argv.index("--model") + 1]
+        allow = (self.config["agents"]["defaults"].get("modelPolicy") or {}).get(
+            "allow"
+        ) or []
+        if ref not in allow:
+            message = (
+                f'Model override "{ref}" is not allowed for agent "{argv[3]}" by'
+                " agents.defaults.modelPolicy.allow"
+            )
+            return Ran(1, json.dumps({"ok": False, "error": {"message": message}}), "")
+        kind = f"agent {argv[3]} {argv[5].rsplit('-', 1)[1]}"
+        return self.answers.get(kind, turn("PONG", ref.partition("/")[0], ref))
+
+    def __call__(self, argv, timeout):
+        if argv[1:3] == ["gateway", "call"]:
+            self.calls.append(argv[3])
+            if argv[3] == "config.get":
+                doc = {
+                    "valid": True,
+                    "path": str(self.path),
+                    "hash": self.revision,
+                    "sourceConfig": redacted_view(self.config),
+                }
+                return Ran(0, json.dumps(doc), "")
+            return self.patch(json.loads(argv[argv.index("--params") + 1]))
+        if argv[1:3] == ["infer", "model"]:
+            self.calls.append(f"infer {argv[argv.index('--model') + 1]}")
+            return self.infer(argv)
+        if argv[1] == "agent":
+            self.calls.append(f"agent {argv[3]} {argv[5].rsplit('-', 1)[1]}")
+            return self.agent(argv)
+        return Ran(0, "{}", "")
+
+    def gateway(self):
+        return claw_autoupdate.ManagedGateway("openclaw", self, config_path=self.path)
+
+
+#: A ref only agent entries run, each through Codex, as the Mini runs Astra.
+CODEX = Promotion("openai/gpt-6.2-astra", "openai/gpt-6.3-astra", ("ingenieria",))
+
+
+def with_codex_chain(config):
+    config = copy.deepcopy(config)
+    agents = config["agents"]
+    agents["defaults"]["models"][CODEX.old_ref] = {}
+    agents["defaults"]["modelPolicy"]["allow"].append(CODEX.old_ref)
+    agents["entries"]["ingenieria"] = {
+        "model": {"primary": CODEX.old_ref},
+        "identity": {"name": "Ingenieria"},
+        "models": {
+            CODEX.old_ref: {
+                "agentRuntime": {"id": "codex"},
+                "params": {"thinking": "xhigh"},
+            }
+        },
+    }
+    return config
+
+
 class ManagedReloadTests(unittest.TestCase):
     def test_uses_the_revision_that_supplied_the_model_chain(self):
-        calls = []
+        fake = ManagedFake(CONFIG)
+        revision = fake.revision
+        params = {}
 
         def run(argv, timeout):
-            method = argv[3]
-            calls.append(method)
-            if method == "config.get":
-                return Ran(
-                    0,
-                    json.dumps(
-                        {
-                            "valid": True,
-                            "path": "/config",
-                            "hash": "r1",
-                            "sourceConfig": CONFIG,
-                        }
-                    ),
-                    "",
-                )
-            params = json.loads(argv[argv.index("--params") + 1])
-            self.assertEqual(params["baseHash"], "r1")
-            self.assertIn("agents", json.loads(params["raw"]))
-            return Ran(1, "", "base hash changed")
+            if argv[1:4] == ["gateway", "call", "config.patch"]:
+                params.update(json.loads(argv[argv.index("--params") + 1]))
+                fake.write(fake.config)  # another writer landed after the read
+            return fake(argv, timeout)
 
-        gateway = claw_autoupdate.ManagedGateway("openclaw", run, config_path="/config")
+        gateway = claw_autoupdate.ManagedGateway("openclaw", run, config_path=fake.path)
         failure = claw_autoupdate._write(
             gateway,
             lambda live: claw_autoupdate.staged(live, "xai/grok-4.7", "xai/grok-4.8"),
             0,
         )
+        self.assertEqual(params["baseHash"], revision)
+        self.assertIn("agents", json.loads(params["raw"]))
         self.assertIn("base hash changed", failure)
-        self.assertEqual(calls, ["config.get", "config.patch"])
+        self.assertEqual(fake.calls, ["config.get", "config.patch"])
+
+    def test_a_change_outside_the_model_paths_reaches_no_cli_argument(self):
+        fake = ManagedFake(CONFIG)
+
+        def also_a_credential(live):
+            touched = copy.deepcopy(live)
+            touched["models"]["providers"]["xai"]["apiKey"] = "la llave de alguien"
+            return touched
+
+        problem = fake.gateway().write_change(also_a_credential)
+
+        self.assertEqual(
+            problem, "el cambio excede las rutas de modelos de recarga en caliente"
+        )
+        self.assertEqual(fake.calls, ["config.get"])
+
+    def test_promotes_a_codex_ref_a_redacted_view_would_hide(self):
+        config = with_codex_chain(CONFIG)
+        fake = ManagedFake(config)
+
+        outcome = claw_autoupdate.promote(fake.gateway(), CODEX)
+
+        self.assertEqual((outcome.status, outcome.detail), ("cambiado", ""))
+        live = fake.config
+        allow = live["agents"]["defaults"]["modelPolicy"]["allow"]
+        self.assertEqual(allow.count(CODEX.new_ref), 1)
+        self.assertNotIn(CODEX.old_ref, json.dumps(live))
+        self.assertEqual(
+            live["agents"]["entries"]["ingenieria"]["models"][CODEX.new_ref],
+            config["agents"]["entries"]["ingenieria"]["models"][CODEX.old_ref],
+        )
+        self.assertEqual(
+            [call for call in fake.calls if call.startswith("agent")],
+            ["agent ingenieria probe", "agent ingenieria verify"],
+        )
 
     def test_stages_the_codex_route_and_probes_the_agent_at_its_effort(self):
         config = copy.deepcopy(CONFIG)
@@ -421,7 +582,8 @@ def merged(config, patch):
     return result
 
 
-def turn(text, winner):
+def turn(text, winner, model=None):
+    trace = {"winnerProvider": winner, **({"winnerModel": model} if model else {})}
     return Ran(
         0,
         json.dumps(
@@ -429,7 +591,7 @@ def turn(text, winner):
                 "runId": "r1",
                 "result": {
                     "payloads": [{"text": text}],
-                    "meta": {"executionTrace": {"winnerProvider": winner}},
+                    "meta": {"executionTrace": trace},
                 },
             }
         ),
