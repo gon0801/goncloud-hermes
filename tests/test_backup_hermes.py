@@ -77,6 +77,18 @@ class Punto12Tests(unittest.TestCase):
             backup_hermes._LIVE_FILE,
         )
 
+    def test_a_live_provider_plugin_lock_is_a_live_file(self):
+        parts = ("runtime", "provider-plugins", "owned-opc00i6a", "owner.lock")
+        self.assertEqual(
+            backup_hermes._transient_reason(Path("x"), parts),
+            backup_hermes._LIVE_FILE,
+        )
+        self.assertIsNone(
+            backup_hermes._transient_reason(
+                Path("x"), ("runtime", "provider-plugins", "owned-x", "config.json")
+            )
+        )
+
     def test_the_empty_pending_messages_folder_is_skipped_not_lost(self):
         error = PermissionError(13, "Permiso denegado")
 
