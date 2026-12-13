@@ -44,7 +44,7 @@ def rewrite(archive, changes):
                 size=len(data), sha256=hashlib.sha256(data).hexdigest()
             )
     contents["manifest.json"] = json.dumps(manifest).encode()
-    with tarfile.open(archive, "w:gz") as tar:
+    with tarfile.open(archive, "w") as tar:
         for name, data in contents.items():
             info = tarfile.TarInfo(name)
             info.size = len(data)
@@ -223,7 +223,7 @@ class RestoreDrillTest(unittest.TestCase):
 
     def test_an_entry_that_escapes_the_temp_dir_stops_the_drill(self):
         self.archive.parent.mkdir(parents=True)
-        with tarfile.open(self.archive, "w:gz") as tar:
+        with tarfile.open(self.archive, "w") as tar:
             info = tarfile.TarInfo("../fuera.txt")
             info.size = 1
             tar.addfile(info, io.BytesIO(b"x"))
@@ -240,7 +240,7 @@ class RestoreDrillTest(unittest.TestCase):
 
     def test_a_backslash_entry_that_would_climb_out_on_windows_stops_the_drill(self):
         self.archive.parent.mkdir(parents=True)
-        with tarfile.open(self.archive, "w:gz") as tar:
+        with tarfile.open(self.archive, "w") as tar:
             info = tarfile.TarInfo("..\\fuera.txt")
             info.size = 1
             tar.addfile(info, io.BytesIO(b"x"))
@@ -262,7 +262,7 @@ class RestoreDrillTest(unittest.TestCase):
         target.mkdir()
         (target / "atajo").symlink_to(self.base, target_is_directory=True)
         self.archive.parent.mkdir(parents=True)
-        with tarfile.open(self.archive, "w:gz") as tar:
+        with tarfile.open(self.archive, "w") as tar:
             info = tarfile.TarInfo("atajo/fuera.txt")
             info.size = 1
             tar.addfile(info, io.BytesIO(b"x"))

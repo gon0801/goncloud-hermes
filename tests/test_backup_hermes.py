@@ -608,12 +608,13 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("No space left on device", line)
         self.assertNotIn("sin leer", line)
-        self.assertEqual(sorted(path.name for path in self.out.glob("*.tar.gz*")), [])
+        self.assertEqual(sorted(path.name for path in self.out.glob("*.tar*")), [])
         self.assertEqual(calls(receiver), [])
 
     def test_leftovers_of_a_killed_run_are_removed(self):
         self.out.mkdir()
-        (self.out / "hermes-backup-20261014.tar.gz.tmp").write_bytes(b"partial")
+        (self.out / "hermes-backup-20261014.tar.tmp").write_bytes(b"partial")
+        (self.out / "hermes-backup-20261013.tar.gz.tmp").write_bytes(b"viejo")
         write(self.out / ".trabajo-k1ll3d/db-0.sqlite", "partial")
 
         code, line = self.backup()
@@ -638,6 +639,31 @@ class BackupTest(unittest.TestCase):
             sorted(path.name for path in self.out.iterdir()),
             ["hermes-backup-20261014.tar.gz", ARCHIVE, "notas.txt"],
         )
+
+    def test_a_tar_gz_left_from_the_old_format_is_pruned_before_its_tar(self):
+        self.out.mkdir()
+        for name in ("hermes-backup-20261014.tar", "hermes-backup-20261014.tar.gz"):
+            (self.out / name).write_text("viejo", encoding="utf-8")
+
+        code, line = self.backup()
+
+        self.assertEqual(code, 0, line)
+        self.assertEqual(
+            sorted(path.name for path in self.out.iterdir()),
+            ["hermes-backup-20261014.tar", ARCHIVE],
+        )
+
+    def test_the_archive_is_an_uncompressed_tar_restic_can_dedup(self):
+        code, line = self.backup()
+
+        self.assertEqual(code, 0, line)
+        archive = self.out / ARCHIVE
+        # "r:" refuses a compressed archive, so this is the format assertion.
+        with tarfile.open(archive, "r:") as tar:
+            self.assertIn("home/config.yaml", tar.getnames())
+        # Every file's bytes sit in the archive as they are, so restic's chunker
+        # stores nothing twice for a file that did not change.
+        self.assertIn(b"kanban:\n  dispatch: true\n", archive.read_bytes())
 
     def test_a_long_windows_path_gets_the_extended_length_prefix(self):
         deep = "C:\\Users\\ehven\\.codex\\skills\\" + "carpeta\\" * 40 + "SKILL.md"
