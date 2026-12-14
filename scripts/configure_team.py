@@ -627,6 +627,7 @@ DIRECTOR_SCRIPTS = (
     "hermes_autoupdate.py",
     "promote_model.py",
     "backup_hermes.py",
+    "limpieza_pc.py",
 )
 
 

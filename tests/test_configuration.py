@@ -686,6 +686,7 @@ class DirectorNativeChainTests(unittest.TestCase):
                     "autoupdate.json",
                     "backup_hermes.py",
                     "hermes_autoupdate.py",
+                    "limpieza_pc.py",
                     "model_lines.py",
                     "model_watch.py",
                     "pinned-models.json",
@@ -697,6 +698,7 @@ class DirectorNativeChainTests(unittest.TestCase):
                 "hermes_autoupdate.py",
                 "promote_model.py",
                 "backup_hermes.py",
+                "limpieza_pc.py",
             ):
                 self.assertEqual(
                     (watcher.parent / name).read_text(encoding="utf-8"),

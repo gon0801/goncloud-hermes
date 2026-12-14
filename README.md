@@ -74,6 +74,12 @@ hermes -p claw cron run <id-del-nuevo>    # primera corrida ahora; no debe llega
 
 Cuando la primera corrida termine sin ERROR y el archivo aparezca en gonserver, puedes borrar `profiles\claw\scripts\backup-claw.sh` y `%LOCALAPPDATA%\hermes\scripts\backup-claw.sh`.
 
+`scripts/limpieza_pc.py` borra cada domingo lo que se acumula solo en la PC: temporales y paquetes de npx viejos, instalaciones y navegadores viejos de Hermes y sus restos `.trash-*`/`.staging-*`. Nunca toca lo que nombra un proceso vivo ni lo que Hermes nombra en `state.db` (la instalacion activa) o en `tools\facts.json` (que herramienta usa cada instalacion). Igual que el respaldo, calla si sale bien y entrega una linea `ERROR` si algo falla:
+
+```powershell
+hermes -p claw cron create "30 5 * * 0" --name limpieza-semanal-pc --script limpieza_pc.py --no-agent --deliver telegram
+```
+
 ### Simulacro de restauracion
 
 `scripts/restore_hermes_check.py` extrae un archivo en una carpeta temporal nueva y comprueba que coincide con su manifiesto (tamano y sha256 de cada archivo), corre `integrity_check` en cada SQLite, lee cada `config.yaml` y cada `.env` sin repetir sus valores, exige `home\.env`, `home\config.yaml`, `home\auth.json`, `home\kanban.db`, `home\backup-key\id_ed25519` y el `config.yaml` de cada perfil, falla si el respaldo anoto algun archivo sin leer, e imprime `OK restauracion de prueba ...: N perfiles, N crons, N bases, N archivos` o `ERROR ...` con salida 1. Nunca toca el home vivo y borra el temporal al terminar. El respaldo y el simulacro abren cada archivo con el prefijo `\\?\` de Windows, asi que una ruta de mas de 260 caracteres ya no falla; `--workdir` sigue disponible para elegir donde va el temporal.
