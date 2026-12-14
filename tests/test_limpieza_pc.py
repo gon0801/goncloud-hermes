@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import limpieza_pc
@@ -81,13 +82,28 @@ class LimpiezaPc(unittest.TestCase):
         self.assertTrue(p["inst_vieja"].exists())
         self.assertTrue(p["chromium_viejo"].exists())
 
-    def test_borra_archivos_de_solo_lectura(self):
-        viejo = self.hacer("hermes/installs/aaaa")
-        self.hacer("hermes/installs/bbbb", viejo=False)
-        f = viejo / "adentro" / "f.txt"
-        os.chmod(f, 0o444)
-        self.assertEqual(limpieza_pc.main(self.local, "otro.exe", AHORA), 0)
-        self.assertFalse(viejo.exists())
+    def test_state_db_ilegible_no_toca_hermes(self):
+        p = self.armar()
+        with mock.patch.object(
+            Path, "read_bytes", side_effect=PermissionError(13, "bloqueado")
+        ):
+            self.assertEqual(limpieza_pc.main(self.local, "otro.exe", AHORA), 1)
+        self.assertTrue(p["inst_vieja"].exists())
+        self.assertTrue(p["chromium_viejo"].exists())
+
+    def test_reintenta_lo_de_solo_lectura(self):
+        llamadas = []
+        funcion = llamadas.append
+        with mock.patch.object(limpieza_pc.os, "chmod") as chmod:
+            limpieza_pc._solo_lectura(funcion, "x/f.txt", PermissionError())
+        chmod.assert_called_once_with("x/f.txt", limpieza_pc.stat.S_IWRITE)
+        self.assertEqual(llamadas, ["x/f.txt"])
+
+    def test_procesos_sin_powershell_es_lista_vacia(self):
+        with mock.patch.object(
+            limpieza_pc, "_powershell_procesos", side_effect=FileNotFoundError()
+        ):
+            self.assertEqual(limpieza_pc.procesos_vivos(), "")
 
 
 if __name__ == "__main__":

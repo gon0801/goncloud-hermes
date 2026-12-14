@@ -53,15 +53,20 @@ def _dirs(carpeta: Path) -> list[Path]:
     return [p for p in _hijos(carpeta) if p.is_dir() and not p.is_symlink()]
 
 
+class SinLeer(Exception):
+    """No se pudo leer algo que protege lo que está en uso: mejor no borrar nada de Hermes."""
+
+
 def _nombrados(hermes: Path) -> bytes:
     """Lo que dicen los archivos sueltos de la carpeta de Hermes, como state.db."""
     partes = []
     for p in _hijos(hermes):
+        if not p.is_file():
+            continue
         try:
-            if p.is_file() and p.stat().st_size < 512 * 1024 * 1024:
-                partes.append(p.read_bytes())
-        except OSError:
-            pass
+            partes.append(p.read_bytes())
+        except OSError as e:
+            raise SinLeer(f"no pude leer {p.name}: {e.strerror or e}") from e
     return b"\n".join(partes)
 
 
@@ -96,21 +101,35 @@ def de_paso(local: Path, ahora: float) -> list[Path]:
     ]
 
 
+def _solo_lectura(funcion, ruta, _error):
+    """Windows no borra un archivo de solo lectura (los de git lo son): se le quita y se reintenta."""
+    os.chmod(ruta, stat.S_IWRITE)
+    funcion(ruta)
+
+
 def borrar(p: Path) -> None:
+    if os.name == "nt" and not str(p).startswith("\\\\?\\"):
+        p = Path("\\\\?\\" + str(p.resolve()))  # rutas de más de 260 caracteres
     if p.is_dir() and not p.is_symlink():
-
-        def solo_lectura(funcion, ruta, _error):
-            os.chmod(ruta, stat.S_IWRITE)
-            funcion(ruta)
-
-        shutil.rmtree(p, onerror=solo_lectura)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(p, onexc=_solo_lectura)
+        else:
+            shutil.rmtree(p, onerror=_solo_lectura)
     else:
         p.unlink()
 
 
 def procesos_vivos() -> str:
     """Ejecutable y línea de comandos de cada proceso, o "" si no se pudo leer."""
-    salida = subprocess.run(
+    try:
+        salida = _powershell_procesos()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return salida.stdout if salida.returncode == 0 else ""
+
+
+def _powershell_procesos() -> subprocess.CompletedProcess:
+    return subprocess.run(
         [
             "powershell",
             "-NoProfile",
@@ -122,7 +141,6 @@ def procesos_vivos() -> str:
         timeout=120,
         check=False,
     )
-    return salida.stdout if salida.returncode == 0 else ""
 
 
 def main(
@@ -141,8 +159,13 @@ def main(
             "ERROR limpieza PC: no se pudo leer la lista de procesos; no toqué las versiones viejas de Hermes"
         )
         return 1
+    try:
+        viejas = de_hermes(local, procesos, ahora)
+    except SinLeer as e:
+        print(f"ERROR limpieza PC: {e}; no toqué las versiones viejas de Hermes")
+        return 1
     fallas = []
-    for p in de_hermes(local, procesos, ahora):
+    for p in viejas:
         try:
             borrar(p)
         except OSError as e:
