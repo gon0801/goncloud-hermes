@@ -11,8 +11,10 @@ mantiene a raya lo que vuelve a crecer:
 - restos de herramientas de Hermes (.trash-*, .staging-*) con más de 7 días.
 
 Nada que aparezca en la línea de comandos de un proceso vivo o que Hermes
-nombre en los archivos de su carpeta (state.db guarda la instalación activa) se
-toca, y si no se puede leer la lista de procesos no se toca nada de Hermes. Las demás
+nombre en los archivos de su carpeta (state.db guarda la instalación activa) o
+en tools/facts.json (qué herramienta usa cada instalación) se toca. Si no se
+puede leer la lista de procesos o alguno de esos archivos, no se borra nada de
+Hermes; sin facts.json no se tocan sus herramientas. Las demás
 versiones viejas de herramientas (git, python, npm) no se borran: Hermes las
 sigue nombrando en su estado o en sus entornos.
 
@@ -58,10 +60,18 @@ class SinLeer(Exception):
     """No se pudo leer algo que protege lo que está en uso: mejor no borrar nada de Hermes."""
 
 
+def _mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _nombrados(hermes: Path) -> bytes:
-    """Lo que dicen los archivos sueltos de la carpeta de Hermes, como state.db."""
+    """Lo que dicen los archivos sueltos de la carpeta de Hermes (state.db guarda la
+    instalación activa) y tools/facts.json (qué herramienta usa cada instalación)."""
     partes = []
-    for p in _hijos(hermes):
+    for p in [*_hijos(hermes), hermes / "tools" / "facts.json"]:
         if not p.is_file():
             continue
         try:
@@ -76,32 +86,39 @@ def _nombrados(hermes: Path) -> bytes:
 def de_hermes(local: Path, procesos: str, ahora: float) -> list[Path]:
     """Lo viejo de Hermes que ningún proceso vivo ni Hermes mismo nombra."""
     hermes = local / "hermes"
-    installs = sorted(_dirs(hermes / "installs"), key=lambda p: p.stat().st_mtime)
+    installs = sorted(_dirs(hermes / "installs"), key=_mtime)
     tools = hermes / "tools"
     chromium = sorted(
         (p for p in _dirs(tools) if re.fullmatch(r"chromium-\d+", p.name)),
         key=lambda p: int(p.name.split("-")[1]),
     )
     restos = [p for p in _hijos(tools) if p.name.startswith((".trash-", ".staging-"))]
-    candidatos = (
-        [p for p in installs[:-1] if _viejo(p, 14, ahora)]
-        + [p for p in chromium[:-1] if _viejo(p, 14, ahora)]
-        + [p for p in restos if _viejo(p, 7, ahora)]
-    )
-    vivos = procesos.lower()
+    candidatos = [p for p in installs[:-1] if _viejo(p, 14, ahora)]
+    # Sin el registro de herramientas no se sabe qué navegador usa cada instalación.
+    if (tools / "facts.json").is_file():
+        candidatos += [p for p in chromium[:-1] if _viejo(p, 14, ahora)]
+        candidatos += [p for p in restos if _viejo(p, 7, ahora)]
     nombrados = _nombrados(hermes)
     return [
         p
         for p in candidatos
-        if str(p).lower() not in vivos and p.name.encode() not in nombrados
+        if not _en_uso(p, procesos) and p.name.encode() not in nombrados
     ]
 
 
-def de_paso(local: Path, ahora: float) -> list[Path]:
-    """Temporales y npx viejos: si algo los usa, Windows no deja borrarlos y se quedan."""
-    return [p for p in _hijos(local / "Temp") if _viejo(p, 7, ahora)] + [
+def _en_uso(p: Path, procesos: str) -> bool:
+    """Si la ruta aparece en algún proceso, escrita con / o con \\ doble."""
+    vivos = procesos.lower().replace("/", "\\").replace("\\\\", "\\")
+    return str(p).lower().replace("/", "\\") in vivos
+
+
+def de_paso(local: Path, procesos: str, ahora: float) -> list[Path]:
+    """Temporales y npx viejos que ningún proceso nombra; si algo los tiene abiertos,
+    Windows no deja borrarlos y se quedan."""
+    viejos = [p for p in _hijos(local / "Temp") if _viejo(p, 7, ahora)] + [
         p for p in _hijos(local / "npm-cache" / "_npx") if _viejo(p, 30, ahora)
     ]
+    return [p for p in viejos if not _en_uso(p, procesos)]
 
 
 def _solo_lectura(funcion, ruta, _error):
@@ -148,7 +165,7 @@ def procesos_vivos() -> str:
         salida = _powershell_procesos()
     except (OSError, subprocess.SubprocessError):
         return ""
-    return salida.stdout if salida.returncode == 0 else ""
+    return (salida.stdout or "") if salida.returncode == 0 else ""
 
 
 def _powershell_procesos() -> subprocess.CompletedProcess:
@@ -157,10 +174,14 @@ def _powershell_procesos() -> subprocess.CompletedProcess:
             "powershell",
             "-NoProfile",
             "-Command",
-            "Get-CimInstance Win32_Process | ForEach-Object { $_.ExecutablePath; $_.CommandLine }",
+            (
+                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+                "Get-CimInstance Win32_Process | ForEach-Object { $_.ExecutablePath; $_.CommandLine }"
+            ),
         ],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
         check=False,
     )
@@ -172,16 +193,14 @@ def main(
     local = local or Path(os.environ["LOCALAPPDATA"])
     ahora = time.time() if ahora is None else ahora
     procesos = procesos_vivos() if procesos is None else procesos
-    for p in de_paso(local, ahora):
+    if not procesos.strip():
+        print("ERROR limpieza PC: no se pudo leer la lista de procesos; no borré nada")
+        return 1
+    for p in de_paso(local, procesos, ahora):
         try:
             borrar(p)
         except OSError:
             pass
-    if not procesos.strip():
-        print(
-            "ERROR limpieza PC: no se pudo leer la lista de procesos; no toqué las versiones viejas de Hermes"
-        )
-        return 1
     try:
         viejas = de_hermes(local, procesos, ahora)
     except SinLeer as e:

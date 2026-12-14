@@ -52,7 +52,11 @@ class LimpiezaPc(unittest.TestCase):
         os.utime(p["inst_activa"], (VIEJO + 10, VIEJO + 10))
         os.utime(p["inst_nueva"], (VIEJO + 20, VIEJO + 20))
         (self.h / "state.db").write_bytes(b"\x00install bbbb\x00")
+        self.facts('{"chromium": {"entry": "chromium-1254", "owners": ["cccc"]}}')
         return p
+
+    def facts(self, texto):
+        (self.h / "tools" / "facts.json").write_text(texto)
 
     def test_borra_lo_viejo_y_respeta_lo_activo(self):
         p = self.armar()
@@ -76,10 +80,42 @@ class LimpiezaPc(unittest.TestCase):
         ):
             self.assertTrue(p[nombre].exists(), nombre)
 
-    def test_sin_procesos_no_toca_hermes(self):
+    def test_el_navegador_de_la_instalacion_activa_se_queda(self):
+        p = self.armar()
+        self.facts('{"chromium": {"entry": "chromium-1208", "owners": ["bbbb"]}}')
+        self.assertEqual(limpieza_pc.main(self.local, "otro.exe", AHORA), 0)
+        self.assertTrue(p["chromium_viejo"].exists())
+        self.assertFalse(p["inst_vieja"].exists())
+
+    def test_sin_registro_de_herramientas_no_las_toca(self):
+        p = self.armar()
+        (self.h / "tools" / "facts.json").unlink()
+        self.assertEqual(limpieza_pc.main(self.local, "otro.exe", AHORA), 0)
+        self.assertTrue(p["chromium_viejo"].exists())
+        self.assertTrue(p["trash"].exists())
+        self.assertFalse(p["inst_vieja"].exists())
+
+    def test_un_proceso_con_barras_dobles_protege_su_carpeta(self):
+        p = self.armar()
+        vivos = (
+            "node -e require('"
+            + str(p["inst_vieja"]).replace("/", "\\\\")
+            + "\\\\x.js')"
+        )
+        self.assertEqual(limpieza_pc.main(self.local, vivos, AHORA), 0)
+        self.assertTrue(p["inst_vieja"].exists())
+
+    def test_un_temporal_viejo_en_uso_se_queda(self):
+        p = self.armar()
+        vivos = str(p["temp_viejo"] / "servidor.js")
+        self.assertEqual(limpieza_pc.main(self.local, vivos, AHORA), 0)
+        self.assertTrue(p["temp_viejo"].exists())
+        self.assertFalse(p["npx_viejo"].exists())
+
+    def test_sin_procesos_no_borra_nada(self):
         p = self.armar()
         self.assertEqual(limpieza_pc.main(self.local, "", AHORA), 1)
-        self.assertFalse(p["temp_viejo"].exists())
+        self.assertTrue(p["temp_viejo"].exists())
         self.assertTrue(p["inst_vieja"].exists())
         self.assertTrue(p["chromium_viejo"].exists())
 

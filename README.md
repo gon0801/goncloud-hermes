@@ -72,13 +72,13 @@ hermes -p claw cron create "0 3 * * *" --name respaldo-diario-hermes --script ba
 hermes -p claw cron run <id-del-nuevo>    # primera corrida ahora; no debe llegar ningun ERROR
 ```
 
-`scripts/limpieza_pc.py` borra cada domingo lo que se acumula solo en la PC: temporales y paquetes de npx viejos, instalaciones y navegadores viejos de Hermes y sus restos `.trash-*`/`.staging-*`. Nunca toca lo que nombra un proceso vivo ni lo que Hermes nombra en `state.db`, que es donde guarda la instalacion activa. Igual que el respaldo, calla si sale bien y entrega una linea `ERROR` si algo falla:
+Cuando la primera corrida termine sin ERROR y el archivo aparezca en gonserver, puedes borrar `profiles\claw\scripts\backup-claw.sh` y `%LOCALAPPDATA%\hermes\scripts\backup-claw.sh`.
+
+`scripts/limpieza_pc.py` borra cada domingo lo que se acumula solo en la PC: temporales y paquetes de npx viejos, instalaciones y navegadores viejos de Hermes y sus restos `.trash-*`/`.staging-*`. Nunca toca lo que nombra un proceso vivo ni lo que Hermes nombra en `state.db` (la instalacion activa) o en `tools\facts.json` (que herramienta usa cada instalacion). Igual que el respaldo, calla si sale bien y entrega una linea `ERROR` si algo falla:
 
 ```powershell
 hermes -p claw cron create "30 5 * * 0" --name limpieza-semanal-pc --script limpieza_pc.py --no-agent --deliver telegram
 ```
-
-Cuando la primera corrida termine sin ERROR y el archivo aparezca en gonserver, puedes borrar `profiles\claw\scripts\backup-claw.sh` y `%LOCALAPPDATA%\hermes\scripts\backup-claw.sh`.
 
 ### Simulacro de restauracion
 
