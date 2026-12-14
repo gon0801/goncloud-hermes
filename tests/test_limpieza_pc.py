@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -81,6 +82,23 @@ class LimpiezaPc(unittest.TestCase):
         self.assertFalse(p["temp_viejo"].exists())
         self.assertTrue(p["inst_vieja"].exists())
         self.assertTrue(p["chromium_viejo"].exists())
+
+    def test_borrar_un_enlace_no_toca_su_destino(self):
+        destino = Path(self._tmp.name + "-afuera")
+        destino.mkdir()
+        (destino / "importante.txt").write_text("no borrar")
+        self.addCleanup(lambda: destino.exists() and shutil.rmtree(destino))
+        enlace = self.local / "enlace"
+        enlace.symlink_to(destino, target_is_directory=True)
+        limpieza_pc.borrar(enlace)
+        self.assertFalse(os.path.lexists(enlace))
+        self.assertEqual((destino / "importante.txt").read_text(), "no borrar")
+
+    def test_un_archivo_enorme_en_hermes_no_deja_tocar_nada(self):
+        p = self.armar()
+        with mock.patch.object(limpieza_pc, "TOPE_NOMBRADOS", 3):
+            self.assertEqual(limpieza_pc.main(self.local, "otro.exe", AHORA), 1)
+        self.assertTrue(p["inst_vieja"].exists())
 
     def test_state_db_ilegible_no_toca_hermes(self):
         p = self.armar()

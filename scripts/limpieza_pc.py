@@ -33,6 +33,7 @@ import time
 from pathlib import Path
 
 DIA = 86400
+TOPE_NOMBRADOS = 512 * 1024 * 1024
 
 
 def _hijos(carpeta: Path) -> list[Path]:
@@ -64,6 +65,8 @@ def _nombrados(hermes: Path) -> bytes:
         if not p.is_file():
             continue
         try:
+            if p.stat().st_size > TOPE_NOMBRADOS:
+                raise SinLeer(f"{p.name} pesa más de lo que reviso")
             partes.append(p.read_bytes())
         except OSError as e:
             raise SinLeer(f"no pude leer {p.name}: {e.strerror or e}") from e
@@ -107,10 +110,30 @@ def _solo_lectura(funcion, ruta, _error):
     funcion(ruta)
 
 
+def _es_enlace(p: Path) -> bool:
+    """Symlink o junction de Windows (is_symlink no ve las junctions antes de 3.12)."""
+    try:
+        info = os.lstat(p)
+    except OSError:
+        return False
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & reparse
+    )
+
+
 def borrar(p: Path) -> None:
+    """Borra p. Si es un enlace, borra solo el enlace y nunca lo que apunta."""
+    if _es_enlace(p):
+        try:
+            os.unlink(p)
+        except (IsADirectoryError, PermissionError):
+            os.rmdir(p)  # junction o symlink de carpeta en Windows
+        return
     if os.name == "nt" and not str(p).startswith("\\\\?\\"):
-        p = Path("\\\\?\\" + str(p.resolve()))  # rutas de más de 260 caracteres
-    if p.is_dir() and not p.is_symlink():
+        # rutas de más de 260 caracteres; abspath no sigue enlaces
+        p = Path("\\\\?\\" + os.path.abspath(p))
+    if p.is_dir():
         if sys.version_info >= (3, 12):
             shutil.rmtree(p, onexc=_solo_lectura)
         else:
