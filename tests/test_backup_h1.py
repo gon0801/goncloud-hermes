@@ -13,6 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 from backup_support import ROOT, backup_hermes, make_install, run_main, settings, write
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from backup_h1 import Budget, Fault, Request, response
 from backup_incremental import H1Settings, exchange, prune_local
 from backup_storage import BackendReceipt, Coverage, SourcePin
