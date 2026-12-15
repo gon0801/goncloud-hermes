@@ -27,11 +27,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import restore_hermes_check  # noqa: E402
 
 
-def rewrite(archive, changes):
+def rewrite(archive, changes, *, unreadable=None):
     """Replace or drop members; with fix_manifest the manifest follows."""
     with tarfile.open(archive) as tar:
         contents = {member.name: tar.extractfile(member).read() for member in tar}
     manifest = json.loads(contents.pop("manifest.json"))
+    if unreadable is not None:
+        manifest["unreadable"] = unreadable
     entries = {entry["path"]: entry for entry in manifest["files"]}
     for name, (data, fix_manifest) in changes.items():
         if data is None:
@@ -217,26 +219,12 @@ class RestoreDrillTest(unittest.TestCase):
             ),
         )
 
-    @unittest.skipIf(os.name == "nt", "chmod 0 does not deny reads on Windows")
-    def test_a_file_the_backup_could_not_read_fails_the_drill(self):
-        memory = self.home / "profiles/claw/memories/MEMORY.md"
-        memory.chmod(0)
-        self.addCleanup(memory.chmod, 0o600)
-        receiver = make_receiver(self.base)
-        code, _ = run_main(settings(self.home, self.user, self.base, receiver))
-        self.assertEqual(code, 1)
-
+    def test_a_historical_manifest_with_unreadable_data_fails_the_drill(self):
+        self.backup()
+        rewrite(self.archive, {}, unreadable=[{"path": "home/synthetic", "error": "denied"}])
         code, line = self.drill()
-
-        self.assertEqual(
-            (code, line),
-            (
-                1,
-                f"ERROR restauracion de prueba {ARCHIVE}: 1 problemas: "
-                "home/profiles/claw/memories/MEMORY.md: no se pudo leer al "
-                "respaldar\n",
-            ),
-        )
+        self.assertEqual(code, 1)
+        self.assertIn("home/synthetic: no se pudo leer al respaldar", line)
 
     def test_an_entry_that_escapes_the_temp_dir_stops_the_drill(self):
         self.archive.parent.mkdir(parents=True)

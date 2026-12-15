@@ -1,17 +1,14 @@
 """Respaldo completo de Hermes para reinstalar en otra PC.
 
-Empaqueta el home de Hermes (menos lo que reinstalar recrea) y los logins de
-las CLIs del enrutador en hermes-backup-YYYYMMDD.tar, lo sube a gonserver y
-conserva los 2 archivos locales mas nuevos. El tar va sin comprimir: restic
-respalda esa carpeta a la nube y solo guarda los trozos nuevos, y gzip
-reescribe el archivo entero cuando cambia un byte. Si todo sale bien no
-imprime nada; si algo falla imprime una sola linea "ERROR ..." y sale con 1,
-y el cron de Hermes entrega esa linea al propietario por Telegram.
+Empaqueta Hermes y los logins del enrutador en un tar sin comprimir. H1 se
+selecciona de forma explicita. La poda requiere evidencia de los consumidores.
+El cron usa la linea "ERROR ..." y el codigo 1 para comunicar un fallo.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import fnmatch
 import hashlib
@@ -30,11 +27,12 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 
-SQLITE_HEADER = b"SQLite format 3\x00"
-# El .tar.gz sigue aqui para que la poda local se lleve los del formato viejo.
-ARCHIVE_PATTERN = re.compile(r"^hermes-backup-(\d{8})\.tar(\.gz)?$")
+import backup_incremental
+from backup_archive import REQUIRED, SQLITE_HEADER
+from backup_h1 import Fault, open_private
+from backup_storage import LockBusy, exclusive, sync_directory
+
 MANIFEST = "manifest.json"
-LOCAL_KEEP = 2
 UPLOAD_ATTEMPTS = 3
 DEFAULT_SERVER = "clawbackup@10.13.13.1"
 # Hermes kills a no_agent cron script at 3600 s; stop first so the error line
@@ -79,8 +77,7 @@ class Deadline:
     def check(self, doing):
         if self.left() <= 0:
             raise BackupError(
-                f"se acabo el tiempo (--budget {self.budget:.0f} s) {doing}; "
-                "no se subio nada"
+                f"se acabo el tiempo (--budget {self.budget:.0f} s) {doing}"
             )
 
 
@@ -342,9 +339,9 @@ class Selection:
     unreadable: list = field(default_factory=list)
     problems: list = field(default_factory=list)
 
-    def cannot_read(self, arcname, path, error):
+    def cannot_read(self, arcname, path, error, *, allow_disappeared=True):
         reason = _transient_reason(path, tuple(arcname.split("/")[1:]))
-        if not reason and isinstance(error, FileNotFoundError):
+        if not reason and allow_disappeared and isinstance(error, FileNotFoundError):
             # Punto 12: el archivo desaparecio entre listar y leer (p. ej. salida
             # de cron podada); un archivo que ya no existe no es dato perdido.
             reason = "desaparecio durante la copia"
@@ -356,35 +353,10 @@ class Selection:
             )
 
 
-def _is_sqlite(path):
-    try:
-        with path.open("rb") as handle:
-            return handle.read(len(SQLITE_HEADER)) == SQLITE_HEADER
-    except OSError:
-        return False
-
-
-def _is_link(entry):
-    """A symlink or a Windows junction.
-
-    The runtime is CPython 3.14, where DirEntry.is_junction exists (3.12+);
-    an older Python falls back to the reparse-point attribute.
-    """
-    if entry.is_symlink():
-        return True
-    is_junction = getattr(entry, "is_junction", None)
-    if is_junction is not None:
-        return is_junction()
-    attributes = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
-    return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-
-
-def _size(path):
-    """A file's size; 0 when stat fails, so reading it reports the failure."""
-    try:
-        return path.stat().st_size
-    except OSError:
-        return 0
+def _is_link(status):
+    return stat.S_ISLNK(status.st_mode) or bool(
+        getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
 
 
 def _megabytes(size):
@@ -431,83 +403,137 @@ def collect(roots, deadline, avoid=()):
     def skip(arcname, reason):
         selection.skipped.append({"path": arcname, "reason": reason})
 
-    def visit(root, path, parts, is_dir, is_link=False):
+    def visit(root, path, parts, metadata):
         arcname = "/".join((root, *parts))
         deadline.check(f"juntando {arcname}")
-        size = None if is_dir else _size(path)
+        try:
+            status = metadata()
+        except OSError as error:
+            selection.cannot_read(arcname, path, error, allow_disappeared=False)
+            return
+        is_dir = stat.S_ISDIR(status.st_mode)
+        size = None if is_dir else status.st_size
         rule = decide(root, parts, size)
         leads = is_dir and _leads_to_keep(root, parts)
         if rule is None and not leads:
             return
-        if is_link:
+        if _is_link(status):
             skip(arcname, "enlace; no se sigue")
             return
         if rule is not None and not rule.keep and not leads:
             skip(arcname, rule.reason)
             return
-        if path.resolve() in avoid:
+        if (
+            is_dir and root == "home" and len(parts) == 3
+            and tuple(part.lower() for part in parts[:2]) == ("runtime", "provider-plugins")
+            and parts[2].lower().startswith("owned-")
+        ):
+            skip(arcname, "directorio temporal de un provider plugin vivo")
+            return
+        if path in avoid:
             skip(arcname, "carpeta de los respaldos")
             return
         if not is_dir:
-            selection.items.append(Item(arcname, path, size, _is_sqlite(path)))
+            if not stat.S_ISREG(status.st_mode):
+                selection.cannot_read(arcname, path, OSError("tipo de archivo no regular"))
+                return
+            selection.items.append(Item(arcname, path, size, False))
             return
         try:
-            entries = sorted(os.scandir(path), key=lambda entry: entry.name)
+            with os.scandir(path) as directory:
+                entries = []
+                for entry in directory:
+                    deadline.check(f"listando {arcname}")
+                    entries.append(entry)
         except OSError as error:
-            selection.cannot_read(arcname, path, error)
+            selection.cannot_read(arcname, path, error, allow_disappeared=False)
             return
-        for entry in entries:
+        for entry in sorted(entries, key=lambda child: child.name):
+            child = (*parts, entry.name)
+            tentative = decide(root, child, 0)
+            if not _leads_to_keep(root, child) and (tentative is None or not tentative.keep):
+                if tentative is not None:
+                    skip("/".join((root, *child)), tentative.reason)
+                continue
             visit(
-                root,
-                Path(entry.path),
-                (*parts, entry.name),
-                entry.is_dir(follow_symlinks=False),
-                _is_link(entry),
+                root, Path(entry.path), child, lambda: entry.stat(follow_symlinks=False),
             )
 
     for root, base in roots.items():
-        base = native(base)
-        if base.is_dir() and not base.is_symlink():
-            visit(root, base, (), True)
+        base = native(Path(os.path.abspath(base)))
 
-    databases = {item.arcname for item in selection.items if item.sqlite}
-    kept = []
-    for item in selection.items:
+        def directory_status():
+            status = base.lstat()
+            if _is_link(status) or not stat.S_ISDIR(status.st_mode):
+                raise OSError("se requiere un directorio real")
+            return status
+
+        visit(root, base, (), directory_status)
+
+    # The owning path sorts before its sidecars. A live SQLite sidecar can
+    # be locked even though the read-only online backup works.
+    databases = set()
+    kept = {}
+    for item in sorted(selection.items, key=lambda item: item.arcname):
+        deadline.check(f"clasificando {item.arcname}")
         owner = re.sub(r"-(wal|shm|journal)$", "", item.arcname)
         if owner != item.arcname and owner in databases:
             skip(item.arcname, "va dentro de la copia de su base")
-        else:
-            kept.append(item)
-    selection.items = kept
+            continue
+        try:
+            with item.path.open("rb") as handle:
+                sqlite = handle.read(len(SQLITE_HEADER)) == SQLITE_HEADER
+        except OSError as error:
+            selection.cannot_read(item.arcname, item.path, error)
+            continue
+        if sqlite:
+            databases.add(item.arcname)
+        kept[item.arcname] = Item(item.arcname, item.path, item.size, sqlite)
+    selection.items = [kept[item.arcname] for item in selection.items if item.arcname in kept]
     _bound_user_side(selection)
     return selection
 
 
-def copy_sqlite(source, target, arcname):
+def copy_sqlite(source, target, arcname, deadline):
     """Online backup (includes WAL content), then integrity_check the copy."""
+    operation = f"copiando SQLite {arcname}"
+    deadline.check(operation)
+    # pathlib's UNC URI for extended Windows paths does not name a local SQLite file.
+    local_source = str(source)
+    if os.name == "nt" and local_source.startswith("\\\\?\\"):
+        local_source = local_source[4:]
+        if local_source.startswith("UNC\\"):
+            local_source = "\\\\" + local_source[4:]
+    uri = Path(local_source).absolute().as_uri() + "?mode=ro"
     try:
-        live = sqlite3.connect(str(source), timeout=60)
-        try:
-            copy = sqlite3.connect(str(target))
-            try:
-                live.backup(copy)
-                copy.execute("pragma journal_mode=delete")
-                result = copy.execute("pragma integrity_check").fetchall()
-            finally:
-                copy.close()
-        finally:
-            live.close()
+        with (
+            contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as live,
+            contextlib.closing(sqlite3.connect(str(target), timeout=0)) as copy,
+        ):
+            live.backup(
+                copy, pages=64, sleep=min(0.02, max(0, deadline.left())),
+                progress=lambda *_: deadline.check(operation),
+            )
+            copy.set_progress_handler(lambda: deadline.left() <= 0, 1000)
+            if copy.execute("pragma journal_mode=delete").fetchone() != ("delete",):
+                raise BackupError(f"no se pudo cerrar el WAL de {arcname}")
+            result = copy.execute("pragma integrity_check(1)").fetchall()
     except sqlite3.DatabaseError as error:
-        raise BackupError(f"la base {arcname} no se pudo copiar: {error}") from error
+        deadline.check(operation)
+        detail = getattr(error, "sqlite_errorname", "SQLite")
+        raise BackupError(f"la base {arcname} no se pudo copiar ({detail})") from error
+    deadline.check(operation)
     if result != [("ok",)]:
-        raise BackupError(f"la base {arcname} no pasa integrity_check: {result[0][0]}")
+        raise BackupError(f"la base {arcname} no pasa integrity_check")
 
 
-def _sha256(path):
+def _sha256(path, deadline):
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
+            deadline.check("calculando sha256")
             digest.update(block)
+    deadline.check("calculando sha256")
     return digest.hexdigest()
 
 
@@ -520,6 +546,44 @@ def _add(tar, arcname, spool, size, mtime):
     tar.addfile(info, spool)
 
 
+class BoundedReader:
+    def __init__(self, handle, deadline, operation):
+        self.handle = handle
+        self.deadline = deadline
+        self.operation = operation
+
+    def read(self, size):
+        self.deadline.check(self.operation)
+        return self.handle.read(size)
+
+    def seek(self, offset):
+        return self.handle.seek(offset)
+
+
+def require_readable(selection):
+    problems = list(selection.problems)
+    if selection.unreadable:
+        problems.append(
+            f"{len(selection.unreadable)} sin leer, p. ej. {selection.unreadable[0]['path']}"
+        )
+    if problems:
+        raise BackupError("; ".join(problems))
+
+
+def require_capture(files):
+    by_name = {entry["path"]: entry for entry in files}
+    required = set(REQUIRED)
+    for name in by_name:
+        parts = name.split("/")
+        if len(parts) > 3 and parts[:2] == ["home", "profiles"] and not parts[2].startswith("."):
+            required.add(f"home/profiles/{parts[2]}/config.yaml")
+    missing = sorted(required - by_name.keys())
+    if missing:
+        raise BackupError(f"falta el archivo obligatorio {missing[0]}")
+    if not by_name["home/kanban.db"]["sqlite"]:
+        raise BackupError("home/kanban.db no es una base SQLite")
+
+
 def write_archive(selection, destination, meta, work, deadline):
     """Write the archive atomically and return its manifest.
 
@@ -528,14 +592,15 @@ def write_archive(selection, destination, meta, work, deadline):
     a second time. Gzip rewrites every byte after the first change.
     """
     files = []
-    partial = destination.with_name(destination.name + ".tmp")
+    require_readable(selection)
+    partial = work / (destination.name + ".tmp")
     try:
-        with tarfile.open(partial, "w") as tar:
+        with open_private(partial) as contents, tarfile.open(fileobj=contents, mode="w") as tar:
             for number, item in enumerate(selection.items):
                 deadline.check(f"escribiendo {item.arcname}")
                 if item.sqlite:
                     copy = work / f"db-{number}.sqlite"
-                    copy_sqlite(item.path, copy, item.arcname)
+                    copy_sqlite(item.path, copy, item.arcname, deadline)
                     source = copy
                 else:
                     source = item.path
@@ -547,6 +612,7 @@ def write_archive(selection, destination, meta, work, deadline):
                         mtime = int(item.path.stat().st_mtime)
                         with source.open("rb") as handle:
                             for block in iter(lambda: handle.read(1 << 20), b""):
+                                deadline.check(f"leyendo {item.arcname}")
                                 digest.update(block)
                                 spool.write(block)
                         size = spool.tell()
@@ -556,9 +622,12 @@ def write_archive(selection, destination, meta, work, deadline):
                     finally:
                         if item.sqlite:
                             source.unlink(missing_ok=True)
+                    spool.seek(0)
+                    if (spool.read(len(SQLITE_HEADER)) == SQLITE_HEADER) != item.sqlite:
+                        raise BackupError(f"cambio el encabezado durante la copia de {item.arcname}")
                     # Outside the read's try: a write error (disk full) must abort
                     # the run, not pass as an unreadable source and ship a broken tar.
-                    _add(tar, item.arcname, spool, size, mtime)
+                    _add(tar, item.arcname, BoundedReader(spool, deadline, item.arcname), size, mtime)
                 files.append(
                     {
                         "path": item.arcname,
@@ -567,36 +636,32 @@ def write_archive(selection, destination, meta, work, deadline):
                         "sqlite": item.sqlite,
                     }
                 )
+            require_readable(selection)
+            require_capture(files)
             manifest = {
                 **meta,
                 "files": files,
                 "skipped": selection.skipped,
                 "unreadable": selection.unreadable,
             }
-            body = json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8")
             with tempfile.SpooledTemporaryFile(32 << 20, dir=work) as spool:
-                spool.write(body)
-                _add(tar, MANIFEST, spool, len(body), int(time.time()))
-        partial.replace(destination)
+                for part in json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(manifest):
+                    deadline.check("codificando el manifiesto")
+                    spool.write(part.encode("utf-8"))
+                created = datetime.datetime.fromisoformat(meta["created"])
+                _add(tar, MANIFEST, BoundedReader(spool, deadline, MANIFEST),
+                     spool.tell(), int(created.timestamp()))
+        with partial.open("r+b") as handle:
+            os.fsync(handle.fileno())
+        deadline.check("publicando el archivo local")
+        try:
+            os.link(partial, destination)
+        except FileExistsError as error:
+            raise BackupError(f"ya existe {destination.name}") from error
+        sync_directory(destination.parent)
     finally:
         partial.unlink(missing_ok=True)
     return manifest
-
-
-def _by_day(path):
-    """Order key: the day, and within a day the .tar over a leftover .tar.gz."""
-    day, compressed = ARCHIVE_PATTERN.match(path.name).groups()
-    return day, not compressed
-
-
-def prune(out_dir, keep=LOCAL_KEEP):
-    archives = sorted(
-        (path for path in out_dir.iterdir() if ARCHIVE_PATTERN.match(path.name)),
-        key=_by_day,
-        reverse=True,
-    )
-    for old in archives[keep:]:
-        old.unlink()
 
 
 def upload(archive, digest, settings, deadline):
@@ -644,20 +709,21 @@ def upload(archive, digest, settings, deadline):
         if done.returncode == 0 and remote == digest:
             return attempt
         if done.returncode != 0:
-            detail = (done.stderr.strip().splitlines() or [""])[-1]
-            failures.append(
-                f"intento {attempt}: salida {done.returncode} {detail}".strip()
-            )
+            failures.append(f"intento {attempt}: salida SSH {done.returncode}")
+            if any(marker in done.stderr.lower() for marker in (
+                "permission denied", "host key verification failed",
+                "remote host identification has changed",
+            )):
+                break
         else:
-            failures.append(
-                f"intento {attempt}: sha256 remoto distinto ({remote[:12]})"
-            )
+            failures.append(f"intento {attempt}: sha256 remoto distinto")
+            break
         if attempt < UPLOAD_ATTEMPTS:
             time.sleep(max(0, min(settings.retry_wait, deadline.left())))
-    raise BackupError(f"no se pudo subir a {settings.server}: {'; '.join(failures)}")
+    raise BackupError(f"no se pudo subir por SSH: {'; '.join(failures)}")
 
 
-def _git_head(git, path):
+def _git_head(git, path, deadline):
     if path is None or not path.exists():
         return None
     try:
@@ -665,7 +731,7 @@ def _git_head(git, path):
             [git, "-C", str(path), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=max(0, min(30, deadline.left())),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -695,6 +761,7 @@ class Settings:
     budget: float = DEFAULT_BUDGET
     retry_wait: float = 30
     clock: object = time.monotonic
+    h1: backup_incremental.H1Settings | None = None
 
 
 def remove_leftovers(out_dir):
@@ -702,7 +769,8 @@ def remove_leftovers(out_dir):
     for path in out_dir.glob("hermes-backup-*.tmp"):
         path.unlink(missing_ok=True)
     for path in out_dir.glob(".trabajo-*"):
-        if path.is_dir():
+        status = path.lstat()
+        if stat.S_ISDIR(status.st_mode) and not _is_link(status):
             shutil.rmtree(path, ignore_errors=True)
 
 
@@ -711,41 +779,57 @@ def run(settings):
     deadline = Deadline(
         settings.clock() + settings.budget, settings.budget, settings.clock
     )
+    home = settings.home.resolve(strict=True)
+    lock = home.parent / f".{home.name}-backup.lock"
+    try:
+        with exclusive(lock, deadline.left):
+            state = home.parent / f".{home.name}-h1"
+            if settings.h1 is not None:
+                backup_incremental.run(settings, state, capture, deadline)
+                return
+            if os.path.lexists(state):
+                raise BackupError("retorno al emisor anterior bloqueado por estado H1")
+            run_legacy(settings, deadline)
+    except LockBusy as error:
+        raise BackupError("ya hay un respaldo en curso") from error
+
+
+def capture(settings, archive, work, deadline, avoid, *, created=None, host=None):
+    roots = {"home": settings.home, "user": settings.user_home}
+    selection = collect(roots, deadline, avoid=avoid)
+    require_readable(selection)
+    meta = {
+        "format": 1,
+        "created": (created or datetime.datetime.now(datetime.timezone.utc)).isoformat(),
+        "host": host if host is not None else platform.node(),
+        "roots": {name: name if host is not None else str(path) for name, path in roots.items()},
+        "hermes": {
+            "version": _hermes_version(settings.home / "hermes-agent"),
+            "commit": _git_head(settings.git, settings.home / "hermes-agent", deadline),
+        },
+        "repo": {
+            "path": str(settings.repo) if settings.repo and host is None else None,
+            "head": _git_head(settings.git, settings.repo, deadline),
+        },
+    }
+    return write_archive(selection, archive, meta, work, deadline)
+
+
+def run_legacy(settings, deadline):
     today = settings.today or datetime.date.today()
-    out_dir = settings.out_dir
+    out_dir = settings.out_dir.resolve()
+    if out_dir.parent == out_dir:
+        raise BackupError("la carpeta de consumo requiere un directorio hermano para staging")
     out_dir.mkdir(parents=True, exist_ok=True)
     remove_leftovers(out_dir)
     archive = out_dir / f"hermes-backup-{today:%Y%m%d}.tar"
-    roots = {"home": settings.home, "user": settings.user_home}
-    selection = collect(roots, deadline, avoid=[out_dir])
-    meta = {
-        "format": 1,
-        "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "host": platform.node(),
-        "roots": {name: str(path) for name, path in roots.items()},
-        "hermes": {
-            "version": _hermes_version(settings.home / "hermes-agent"),
-            "commit": _git_head(settings.git, settings.home / "hermes-agent"),
-        },
-        "repo": {
-            "path": str(settings.repo) if settings.repo else None,
-            "head": _git_head(settings.git, settings.repo),
-        },
-    }
-    with tempfile.TemporaryDirectory(prefix=".trabajo-", dir=out_dir) as work:
-        manifest = write_archive(selection, archive, meta, Path(work), deadline)
-    prune(out_dir)
-    digest = _sha256(archive)
+    with tempfile.TemporaryDirectory(prefix=".trabajo-", dir=out_dir.parent) as work:
+        capture(settings, archive, Path(work), deadline, [out_dir, Path(work)])
+    digest = _sha256(archive, deadline)
     try:
         upload(archive, digest, settings, deadline)
     except BackupError as error:
-        raise BackupError(f"{error}; copia local en {archive}") from error
-    problems = list(selection.problems)
-    unreadable = manifest["unreadable"]
-    if unreadable:
-        problems.append(f"{len(unreadable)} sin leer, p. ej. {unreadable[0]['path']}")
-    if problems:
-        raise BackupError(f"subido, pero {'; '.join(problems)}")
+        raise BackupError(f"{error}; copia local en {archive.name}") from error
 
 
 def default_home(script):
@@ -772,13 +856,15 @@ def _installed_setup(script):
 def parse_settings(argv):
     setup = _installed_setup(__file__)
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--home", type=Path, default=default_home(__file__))
-    parser.add_argument("--user-home", type=Path, default=Path.home())
+    parser.add_argument("--home", type=Path)
+    parser.add_argument("--user-home", type=Path)
     parser.add_argument("--out", type=Path, help="default: <home>/../hermes-respaldo")
     parser.add_argument("--key-dir", type=Path, help="default: <home>/backup-key")
-    parser.add_argument("--server", default=DEFAULT_SERVER)
+    parser.add_argument("--server")
     parser.add_argument("--ssh", default=shutil.which("ssh") or "ssh")
     parser.add_argument("--repo", type=Path, default=setup.get("checkout"))
+    parser.add_argument("--h1-mode", choices=("FULL", "DELTA", "QUERY", "RETURN_FULL"))
+    parser.add_argument("--h1-config", type=Path)
     parser.add_argument(
         "--budget",
         type=float,
@@ -786,28 +872,39 @@ def parse_settings(argv):
         help="segundos; menor que cron.script_timeout_seconds de Hermes",
     )
     args = parser.parse_args(argv)
-    home = args.home.resolve()
+    if bool(args.h1_mode) != bool(args.h1_config):
+        parser.error("--h1-mode requiere --h1-config y viceversa")
+    if args.h1_mode and not all((args.home, args.user_home, args.out, args.key_dir, args.server)):
+        parser.error("H1 requiere raices, clave y destino explicitos")
+    home = (args.home or default_home(__file__)).resolve()
     return Settings(
         home=home,
-        user_home=args.user_home.resolve(),
+        user_home=(args.user_home or Path.home()).resolve(),
         out_dir=args.out or home.parent / "hermes-respaldo",
         key_dir=args.key_dir or home / "backup-key",
-        server=args.server,
+        server=args.server or DEFAULT_SERVER,
         ssh=(args.ssh,),
         repo=Path(args.repo) if args.repo else None,
         git=setup.get("git") or shutil.which("git") or "git",
         budget=args.budget,
+        h1=backup_incremental.load(args.h1_config, args.h1_mode) if args.h1_mode else None,
     )
 
 
 def main(argv=None, settings=None):
     try:
         run(settings or parse_settings(argv))
-    except BackupError as error:
+    except (BackupError, Fault) as error:
         print(f"ERROR respaldo Hermes: {error}")
         return 1
+    except backup_incremental.Uncertain:
+        print("ERROR respaldo Hermes: H1 sin acuse confirmado; operacion retenida")
+        return 1
+    except OSError as error:
+        print(f"ERROR respaldo Hermes: {error.strerror or type(error).__name__}")
+        return 1
     except Exception as error:  # noqa: BLE001 - the cron must deliver every failure
-        print(f"ERROR respaldo Hermes: {type(error).__name__}: {error}")
+        print(f"ERROR respaldo Hermes: {type(error).__name__}")
         return 1
     return 0
 

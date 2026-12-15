@@ -684,7 +684,11 @@ class DirectorNativeChainTests(unittest.TestCase):
                 sorted(path.name for path in watcher.parent.iterdir()),
                 [
                     "autoupdate.json",
+                    "backup_archive.py",
+                    "backup_h1.py",
                     "backup_hermes.py",
+                    "backup_incremental.py",
+                    "backup_storage.py",
                     "hermes_autoupdate.py",
                     "limpieza_pc.py",
                     "model_lines.py",
@@ -697,7 +701,11 @@ class DirectorNativeChainTests(unittest.TestCase):
                 "model_lines.py",
                 "hermes_autoupdate.py",
                 "promote_model.py",
+                "backup_archive.py",
+                "backup_h1.py",
                 "backup_hermes.py",
+                "backup_incremental.py",
+                "backup_storage.py",
                 "limpieza_pc.py",
             ):
                 self.assertEqual(

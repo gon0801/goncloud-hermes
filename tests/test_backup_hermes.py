@@ -302,14 +302,12 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(
             line,
-            "ERROR respaldo Hermes: subido, pero user/.codex/skills/big/model.bin "
+            "ERROR respaldo Hermes: user/.codex/skills/big/model.bin "
             "pesa 2 KB (tope 1 KB por archivo del perfil de usuario) y quedo fuera; "
             "si es una cache nueva agrega una regla\n",
         )
-        self.assertEqual(len(calls(receiver)), 1)
-        self.assertNotIn(
-            "user/.codex/skills/big/model.bin", members(self.out / ARCHIVE)
-        )
+        self.assertEqual(calls(receiver), [])
+        self.assertFalse((self.out / ARCHIVE).exists())
 
     def test_a_user_side_over_the_total_limit_fails_the_run(self):
         write(self.user / ".codex/skills/big/a.md", "x" * 2000)
@@ -321,11 +319,11 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(
             line,
-            "ERROR respaldo Hermes: subido, pero el perfil de usuario suma 3 KB "
+            "ERROR respaldo Hermes: el perfil de usuario suma 3 KB "
             "(tope 2 KB); el archivo mas grande es user/.codex/skills/big/a.md "
             "(2 KB)\n",
         )
-        self.assertIn("user/.codex/skills/big/b.md", members(self.out / ARCHIVE))
+        self.assertFalse((self.out / ARCHIVE).exists())
 
     def test_every_manifest_entry_matches_the_bytes_archived(self):
         self.backup()
@@ -395,7 +393,7 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(
             line,
             "ERROR respaldo Hermes: la base home/profiles/claw/broken.db no pasa "
-            "integrity_check: row 101 missing from index i\n",
+            "integrity_check\n",
         )
         self.assertEqual(sorted(path.name for path in self.out.iterdir()), [])
         self.assertEqual(calls(receiver), [])
@@ -437,22 +435,20 @@ class BackupTest(unittest.TestCase):
         code, line = self.backup(receiver)
 
         archive = self.out / ARCHIVE
-        failure = (
-            "salida 255 ssh: connect to host 10.13.13.1 port 22: Connection timed out"
-        )
+        failure = "salida SSH 255"
         self.assertEqual(code, 1)
         self.assertEqual(
             line,
-            "ERROR respaldo Hermes: no se pudo subir a clawbackup@10.13.13.1: "
+            "ERROR respaldo Hermes: no se pudo subir por SSH: "
             f"intento 1: {failure}; intento 2: {failure}; intento 3: {failure}; "
-            f"copia local en {archive}\n",
+            f"copia local en {archive.name}\n",
         )
         self.assertEqual(len(calls(receiver)), 3)
         self.assertEqual(sorted(path.name for path in self.out.iterdir()), [ARCHIVE])
         self.assertEqual(manifest(archive)["format"], 1)
 
     @unittest.skipIf(os.name == "nt", "chmod 0 does not deny reads on Windows")
-    def test_an_unreadable_file_is_uploaded_around_and_fails_the_run(self):
+    def test_an_unreadable_file_blocks_upload_and_publication(self):
         login = self.home / "auth.json"
         login.chmod(0)
         self.addCleanup(login.chmod, 0o600)
@@ -463,13 +459,10 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(
             line,
-            "ERROR respaldo Hermes: subido, pero 1 sin leer, p. ej. home/auth.json\n",
+            "ERROR respaldo Hermes: 1 sin leer, p. ej. home/auth.json\n",
         )
-        self.assertEqual(len(calls(receiver)), 1)
-        self.assertEqual(
-            manifest(self.out / ARCHIVE)["unreadable"],
-            [{"path": "home/auth.json", "error": "Permission denied"}],
-        )
+        self.assertEqual(calls(receiver), [])
+        self.assertFalse((self.out / ARCHIVE).exists())
 
     @unittest.skipIf(os.name == "nt", "chmod 0 does not deny reads on Windows")
     def test_an_unreadable_directory_fails_the_run(self):
@@ -484,7 +477,7 @@ class BackupTest(unittest.TestCase):
             (
                 1,
                 (
-                    "ERROR respaldo Hermes: subido, pero 1 sin leer, "
+                    "ERROR respaldo Hermes: 1 sin leer, "
                     "p. ej. home/profiles/claw/memories\n"
                 ),
             ),
@@ -544,7 +537,7 @@ class BackupTest(unittest.TestCase):
         code, line = self.backup(make_receiver(self.base, mode="badsum"))
 
         self.assertEqual(code, 1)
-        self.assertIn("intento 3: sha256 remoto distinto (000000000000)", line)
+        self.assertIn("intento 1: sha256 remoto distinto", line)
 
     def test_one_transient_failure_still_ends_ok(self):
         receiver = make_receiver(self.base, fail_first=1)
@@ -562,7 +555,7 @@ class BackupTest(unittest.TestCase):
         )
 
         self.assertEqual(code, 1)
-        self.assertIn("intento 1: sin tiempo antes del corte del cron", line)
+        self.assertIn("calculando sha256", line)
         self.assertEqual(calls(receiver), [])
 
     def test_a_spent_budget_stops_collecting_before_anything_is_written(self):
@@ -576,7 +569,7 @@ class BackupTest(unittest.TestCase):
                 1,
                 (
                     "ERROR respaldo Hermes: se acabo el tiempo (--budget 0 s) "
-                    "juntando home; no se subio nada\n"
+                    "juntando home\n"
                 ),
             ),
         )
@@ -585,11 +578,11 @@ class BackupTest(unittest.TestCase):
 
     def test_a_budget_spent_while_writing_aborts_without_a_partial_file(self):
         receiver = make_receiver(self.base)
-        partial = self.out / f"{ARCHIVE}.tmp"
+        def clock():
+            expired = any(self.base.glob(f".trabajo-*/{ARCHIVE}.tmp"))
+            return time.monotonic() + (1_000_000 if expired else 0)
 
-        code, line = self.backup(
-            receiver, budget=100, clock=clock_jumping_once(partial)
-        )
+        code, line = self.backup(receiver, budget=100, clock=clock)
 
         self.assertEqual(
             (code, line),
@@ -597,7 +590,7 @@ class BackupTest(unittest.TestCase):
                 1,
                 (
                     "ERROR respaldo Hermes: se acabo el tiempo (--budget 100 s) "
-                    "escribiendo home/.env; no se subio nada\n"
+                    "escribiendo home/.env\n"
                 ),
             ),
         )
@@ -634,7 +627,7 @@ class BackupTest(unittest.TestCase):
         self.assertEqual((code, line), (0, ""))
         self.assertEqual(sorted(path.name for path in self.out.iterdir()), [ARCHIVE])
 
-    def test_only_the_two_newest_local_archives_stay(self):
+    def test_local_pruning_requires_independent_evidence(self):
         self.out.mkdir()
         for name in (
             "hermes-backup-20261001.tar.gz",
@@ -649,10 +642,11 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(code, 0, line)
         self.assertEqual(
             sorted(path.name for path in self.out.iterdir()),
-            ["hermes-backup-20261014.tar.gz", ARCHIVE, "notas.txt"],
+            ["hermes-backup-20260930.tar.gz", "hermes-backup-20261001.tar.gz",
+             "hermes-backup-20261014.tar.gz", ARCHIVE, "notas.txt"],
         )
 
-    def test_a_tar_gz_left_from_the_old_format_is_pruned_before_its_tar(self):
+    def test_historical_variants_are_kept_without_independent_evidence(self):
         self.out.mkdir()
         for name in ("hermes-backup-20261014.tar", "hermes-backup-20261014.tar.gz"):
             (self.out / name).write_text("viejo", encoding="utf-8")
@@ -662,7 +656,7 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(code, 0, line)
         self.assertEqual(
             sorted(path.name for path in self.out.iterdir()),
-            ["hermes-backup-20261014.tar", ARCHIVE],
+            ["hermes-backup-20261014.tar", "hermes-backup-20261014.tar.gz", ARCHIVE],
         )
 
     def test_the_archive_is_an_uncompressed_tar_restic_can_dedup(self):
@@ -698,12 +692,9 @@ class BackupTest(unittest.TestCase):
             ],
         )
 
-    def test_a_junction_is_recognized_without_is_junction(self):
+    def test_reparse_metadata_is_recognized_without_following(self):
         def entry(attributes):
-            status = types.SimpleNamespace(st_file_attributes=attributes)
-            return types.SimpleNamespace(
-                is_symlink=lambda: False, stat=lambda follow_symlinks: status
-            )
+            return types.SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=attributes)
 
         self.assertEqual(
             [
