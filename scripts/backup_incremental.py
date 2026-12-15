@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from backup_archive import ArchiveRules, unique_json, validate
+from backup_archive import rules_for_family, unique_json, validate
 from backup_h1 import (
     BLOCK, CEILING, DEFAULT_MAX_PATCH, DEFAULT_MAX_TAR, ERRORS, LABEL,
     Budget, Fault, Job, Request, Zstd, build_codec,
@@ -28,6 +28,18 @@ from backup_h1 import (
 from backup_storage import (
     CoverageDirectory, Snapshot, exclusive, require_coverage, sync_directory, validate_consumers,
 )
+
+
+def state_dir(home: Path) -> Path:
+    return home.parent / f".{home.name.lstrip('.')}-h1"
+
+
+def lock_path(home: Path) -> Path:
+    return home.parent / f".{home.name.lstrip('.')}-backup.lock"
+
+
+def _archive_name(family: str, date: str) -> str:
+    return f"{family}-backup-{date}.tar"
 
 
 class Uncertain(Exception):
@@ -309,7 +321,7 @@ def _regular(path):
 
 def _confirm(operation, frozen, settings, ledger, budget):
     _same(frozen, operation, budget, settings.h1.max_tar)
-    dest = settings.out_dir.resolve() / f"hermes-backup-{operation['date']}.tar"
+    dest = settings.out_dir.resolve() / _archive_name(settings.h1.family, operation['date'])
     dest.parent.mkdir(parents=True, exist_ok=True)
     if os.path.lexists(dest.with_suffix(".tar.gz")):
         raise Fault("DRIFT")
@@ -331,12 +343,12 @@ def _freeze(settings, capture, operation, frozen, ledger, budget, deadline):
             candidate = frozen if frozen.exists() else scratch_dir / "archive.tar"
             if not frozen.exists():
                 capture(settings, candidate, scratch_dir, deadline,
-                        [settings.out_dir, frozen.parent.parent],
+                        [settings.out_dir, frozen.parent.parent.parent],
                         created=dt.datetime.fromisoformat(operation["started"]), host=config.origin)
             with candidate.open("rb") as source:
                 size, digest = measure(source, budget, config.max_tar)
                 source.seek(0)
-                validate(source, size, scratch_dir, ArchiveRules(), operation["date"],
+                validate(source, size, scratch_dir, rules_for_family(settings.h1.family), operation["date"],
                          config.timezone(), budget)
             if candidate != frozen:
                 os.link(candidate, frozen)
@@ -373,7 +385,7 @@ def _operate(settings, state, capture, ledger, budget, deadline):
         date = started.astimezone(config.timezone()).strftime("%Y%m%d")
         if base and base["date"] == date:
             _same(root / base["token"] / "archive.tar", base, budget, config.max_tar)
-            _same(settings.out_dir / f"hermes-backup-{date}.tar", base, budget, config.max_tar)
+            _same(settings.out_dir / _archive_name(config.family, date), base, budget, config.max_tar)
             if _query(settings, base, budget) != "ACK":
                 raise Fault("DRIFT")
             return
@@ -381,7 +393,7 @@ def _operate(settings, state, capture, ledger, budget, deadline):
             raise Fault("HOLD")
         if config.mode in ("DELTA", "RETURN_FULL") and (base is None or date <= base["date"]):
             raise Fault("BASE")
-        if (settings.out_dir / f"hermes-backup-{date}.tar").exists():
+        if (settings.out_dir / _archive_name(config.family, date)).exists():
             raise Fault("CONFLICT")
         pending = {
             "date": date, "started": started.isoformat(), "mode": config.mode,
@@ -396,7 +408,7 @@ def _operate(settings, state, capture, ledger, budget, deadline):
     folder = root / pending["token"]
     folder.mkdir(mode=0o700, exist_ok=True)
     frozen = folder / "archive.tar"
-    if os.path.lexists(settings.out_dir / f"hermes-backup-{pending['date']}.tar.gz"):
+    if os.path.lexists(settings.out_dir / f"{config.family}-backup-{pending['date']}.tar.gz"):
         raise Fault("HOLD")
     if pending["status"] == "CAPTURE":
         if config.mode == "QUERY":
@@ -518,21 +530,21 @@ def prune_local(settings, retire_authority):
     """Separate local maintenance API. Every removal requires an external lease."""
     budget = Budget.start(settings.budget, settings.clock)
     home = settings.home.resolve(strict=True)
-    state = home.parent / f".{home.name}-h1"
+    state = state_dir(home)
     journal = state / "sender.sqlite3"
     if not journal.is_file():
         raise Fault("HOLD")
-    with exclusive(home.parent / f".{home.name}-backup.lock", budget.left):
+    with exclusive(lock_path(home), budget.left):
         with contextlib.closing(sqlite3.connect(journal, timeout=0)) as db:
             ledger = Ledger(db, _identity(settings, budget))
             if ledger.data["pending"] is not None or ledger.data["base"] is None:
                 raise Fault("HOLD")
             db.row_factory = sqlite3.Row
             rows = list(db.execute("SELECT * FROM confirmed ORDER BY date"))
-            paths = {f"hermes-backup-{row['date']}.tar": row for row in rows}
+            paths = {_archive_name(settings.h1.family, row['date']): row for row in rows}
             for path in settings.out_dir.iterdir():
                 budget.left()
-                if path.name.lower().startswith("hermes-backup-") and path.name not in paths:
+                if path.name.lower().startswith(f"{settings.h1.family}-backup-") and path.name not in paths:
                     raise Fault("DRIFT")
             kept = [row for row in rows if row["status"] == "KEPT"]
             retiring = [row for row in rows if row["status"] == "RETIRING"]
@@ -551,7 +563,7 @@ def prune_local(settings, retire_authority):
                 with retire_authority(snapshot, budget) as coverage:
                     require_coverage(settings.h1.consumers, [snapshot], coverage, settings.h1.now())
                     source = state / "frozen" / row["token"] / "archive.tar"
-                    path = settings.out_dir / f"hermes-backup-{row['date']}.tar"
+                    path = settings.out_dir / _archive_name(settings.h1.family, row['date'])
                     if row["status"] == "KEPT" or os.path.lexists(source):
                         _same(source, row, budget, settings.h1.max_tar)
                     budget.left()
@@ -576,14 +588,14 @@ def adopt_local_base(settings, date):
     """Operator-only migration adopting an existing local tar confirmed ACK on receiver."""
     budget = Budget.start(settings.budget, settings.clock)
     home = settings.home.resolve(strict=True)
-    state = home.parent / f".{home.name}-h1"
+    state = state_dir(home)
     out = settings.out_dir.resolve()
     if out.is_relative_to(state) or state.is_relative_to(out):
         raise Fault("DRIFT")
-    source = out / f"hermes-backup-{date}.tar"
+    source = out / _archive_name(settings.h1.family, date)
     if not _regular(source):
         raise Fault("BASE")
-    with exclusive(home.parent / f".{home.name}-backup.lock", budget.left):
+    with exclusive(lock_path(home), budget.left):
         state.mkdir(mode=0o700, exist_ok=True)
         if state.resolve(strict=True) != state:
             raise Fault("DRIFT")

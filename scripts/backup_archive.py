@@ -17,6 +17,17 @@ REQUIRED = frozenset({
     "home/.env", "home/config.yaml", "home/auth.json", "home/kanban.db",
     "home/backup-key/id_ed25519",
 })
+MAUSBOT_REQUIRED = frozenset({
+    "mausbot/bots.json",
+    "mausbot/messages.db",
+    "mausbot/runtime.db",
+    "mausbot/registry.db",
+})
+MAUSBOT_REQUIRED_DBS = frozenset({
+    "mausbot/messages.db",
+    "mausbot/runtime.db",
+    "mausbot/registry.db",
+})
 SQLITE_HEADER = b"SQLite format 3\x00"
 ZERO = bytes(512)
 DOS_DEVICE = re.compile(r"(?i)(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])")
@@ -25,11 +36,25 @@ DOS_DEVICE = re.compile(r"(?i)(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-
 @dataclass(frozen=True)
 class ArchiveRules:
     required: frozenset[str] = REQUIRED
+    required_databases: frozenset[str] = frozenset({"home/kanban.db"})
     profile_prefix: str = "home/profiles/"
     roots: tuple[str, ...] = ("home", "user")
     max_members: int = 100_000
     max_manifest: int = 24 << 20
     max_database: int = 512 << 20
+
+
+def rules_for_family(family: str) -> ArchiveRules:
+    if family == "hermes":
+        return ArchiveRules()
+    if family == "mausbot":
+        return ArchiveRules(
+            required=MAUSBOT_REQUIRED,
+            required_databases=MAUSBOT_REQUIRED_DBS,
+            profile_prefix="",
+            roots=("mausbot", "companion", "workspace", "roaming"),
+        )
+    raise ValueError(f"familia H1 desconocida: {family}")
 
 
 def unique_json(pairs):
@@ -144,8 +169,9 @@ def _manifest(data, inventory, rules, requested_date, zone, *, allow_legacy=Fals
         records[name] = (size, sha, sqlite)
     if records != inventory or not rules.required <= records.keys():
         raise Fault("ARCHIVE")
-    if "home/kanban.db" in rules.required and not records["home/kanban.db"][2]:
-        raise Fault("ARCHIVE")
+    for db_name in rules.required_databases:
+        if db_name in rules.required and not records[db_name][2]:
+            raise Fault("ARCHIVE")
     for name in records:
         if rules.profile_prefix and name.startswith(rules.profile_prefix):
             profile, sep, _ = name[len(rules.profile_prefix):].partition("/")
