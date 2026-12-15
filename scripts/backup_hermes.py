@@ -230,6 +230,7 @@ def _user_rules():
     yield Rule("user", "**/history.jsonl", False, _SESSIONS)
     yield Rule("user", "**/session_index.jsonl", False, _SESSIONS)
     yield Rule("user", ".codex/*.sqlite*", False, _SESSIONS)
+    yield Rule("user", ".local/share/opencode/*.db*", False, _SESSIONS)
     yield Rule(
         "user",
         ".claude/plugins/known_marketplaces.json",
@@ -476,9 +477,10 @@ def collect(roots, deadline, avoid=()):
     kept = {}
     for item in sorted(selection.items, key=lambda item: item.arcname):
         deadline.check(f"clasificando {item.arcname}")
-        owner = re.sub(r"-(wal|shm|journal)$", "", item.arcname)
-        if owner != item.arcname and owner in databases:
-            skip(item.arcname, "va dentro de la copia de su base")
+        owner = re.sub(r"-(wal|shm|journal)$", "", item.arcname, flags=re.IGNORECASE)
+        if owner != item.arcname:
+            reason = "va dentro de la copia de su base" if owner in databases else "auxiliar SQLite sin su base"
+            skip(item.arcname, reason)
             continue
         try:
             with item.path.open("rb") as handle:
@@ -877,17 +879,27 @@ def parse_settings(argv):
     if args.h1_mode and not all((args.home, args.user_home, args.out, args.key_dir, args.server)):
         parser.error("H1 requiere raices, clave y destino explicitos")
     home = (args.home or default_home(__file__)).resolve()
+    h1_settings = None
+    ssh_cmd = (args.ssh,)
+    if args.h1_mode:
+        h1_settings = backup_incremental.load(args.h1_config, args.h1_mode)
+    else:
+        cron_cfg = home.parent / f".{home.name}-h1" / "config.json"
+        if cron_cfg.is_file():
+            h1_settings, ssh_override = backup_incremental.load_cron_config(cron_cfg)
+            if ssh_override:
+                ssh_cmd = (ssh_override,)
     return Settings(
         home=home,
         user_home=(args.user_home or Path.home()).resolve(),
         out_dir=args.out or home.parent / "hermes-respaldo",
         key_dir=args.key_dir or home / "backup-key",
         server=args.server or DEFAULT_SERVER,
-        ssh=(args.ssh,),
+        ssh=ssh_cmd,
         repo=Path(args.repo) if args.repo else None,
         git=setup.get("git") or shutil.which("git") or "git",
         budget=args.budget,
-        h1=backup_incremental.load(args.h1_config, args.h1_mode) if args.h1_mode else None,
+        h1=h1_settings,
     )
 
 

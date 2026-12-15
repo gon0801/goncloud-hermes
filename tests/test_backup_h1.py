@@ -847,3 +847,71 @@ class DistributedAcceptanceTest(unittest.TestCase):
         self.assertEqual(len(kh_opts), 1)
         if os.name == "nt":
             self.assertNotIn("\\", kh_opts[0])
+
+    def test_loose_file_under_profiles_and_orphaned_sqlite_sidecars_pass_validation(self):
+        lab = Lab(self.root / "real_shapes")
+        write(lab.home / "profiles/old-backup-20260930.tar.gz", "historical")
+        write(lab.user / ".local/share/opencode/opencode.db-shm", "shm-bytes")
+        write(lab.home / "orphan.db-wal", "wal-bytes")
+        write(lab.home / "orphan.db-shm", "shm-bytes")
+        write(lab.home / "orphan.db-journal", "journal-bytes")
+        self.assertEqual(run_main(lab.config("FULL", A)), (0, ""))
+        self.assertTrue(lab.final(DAY_A).is_file())
+
+    def test_adopt_existing_and_adopt_local_base_enable_h1_over_populated_store(self):
+        import backup_incremental
+        from backup_support import make_receiver
+        from receiver.ingress import Config, adopt_existing
+
+        now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        day_now = now_utc.strftime("%Y%m%d")
+        day_next = now_utc + dt.timedelta(days=1)
+
+        # Produce a clean legacy tar for today's UTC date without H1 state
+        legacy_root = self.root / "legacy_src"
+        legacy_home, legacy_user = make_install(legacy_root)
+        rec = make_receiver(legacy_root)
+        legacy_cfg = settings(legacy_home, legacy_user, legacy_root, rec, today=now_utc.date())
+        self.assertEqual(run_main(legacy_cfg), (0, ""))
+        legacy_tar = legacy_cfg.out_dir / f"hermes-backup-{day_now}.tar"
+        legacy_bytes = legacy_tar.read_bytes()
+        legacy_sha = hashlib.sha256(legacy_bytes).hexdigest()
+
+        # Pre-populate H1 consume store with that legacy tar and adopt it
+        lab = Lab(self.root / "adopt")
+        lab.receiver(now=now_utc)
+        (lab.consume / legacy_tar.name).write_bytes(legacy_bytes)
+        (lab.root / "respaldo").mkdir(parents=True, exist_ok=True)
+        (lab.root / "respaldo" / legacy_tar.name).write_bytes(legacy_bytes)
+        rcfg = Config(
+            "lab-origin", "hermes", lab.consume, lab.private,
+            dt.timezone.utc, lambda: now_utc, process_only_lab=True,
+        )
+        adopted = adopt_existing(rcfg)
+        self.assertEqual(len(adopted), 1)
+        self.assertEqual((adopted[0].date, adopted[0].sha), (day_now, legacy_sha))
+        # Idempotent second call
+        self.assertEqual(adopt_existing(rcfg), ())
+
+        # Adopt local base (requires QUERY -> ACK against receiver)
+        sender_cfg = lab.config("DELTA", day_next)
+        local_adopted = backup_incremental.adopt_local_base(sender_cfg, day_now)
+        self.assertEqual((local_adopted.date, local_adopted.sha), (day_now, legacy_sha))
+        self.assertEqual(backup_incremental.adopt_local_base(sender_cfg, day_now), local_adopted)
+
+    def test_parse_settings_loads_opt_in_cron_h1_config_with_ssh_override(self):
+        home, user = make_install(self.root / "cron_optin")
+        h1_dir = home.parent / f".{home.name}-h1"
+        h1_dir.mkdir(mode=0o700)
+        write(h1_dir / "config.json", json.dumps({
+            "mode": "DELTA",
+            "ssh": "/opt/git/ssh",
+            "origin": "lab-origin",
+            "family": "hermes",
+            "identity": "lab-session",
+            "zone": "UTC",
+        }))
+        parsed = backup_hermes.parse_settings(["--home", str(home), "--user-home", str(user)])
+        self.assertIsNotNone(parsed.h1)
+        self.assertEqual(parsed.h1.mode, "DELTA")
+        self.assertEqual(parsed.ssh, ("/opt/git/ssh",))

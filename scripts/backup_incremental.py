@@ -71,7 +71,7 @@ class H1Settings:
         return ZoneInfo(self.zone)
 
 
-def load(path, mode):
+def _load_values(path, *, allow_cron_fields=False):
     resolved = path.resolve(strict=True)
     status = resolved.lstat()
     if (
@@ -82,6 +82,10 @@ def load(path, mode):
         raise ValueError("config cliente H1")
     values = json.loads(resolved.read_bytes(), object_pairs_hook=unique_json)
     if not isinstance(values, dict):
+        raise ValueError("config cliente H1")
+    mode = values.pop("mode", "DELTA") if allow_cron_fields else None
+    ssh_override = values.pop("ssh", None) if allow_cron_fields else None
+    if ssh_override is not None and (not isinstance(ssh_override, str) or not ssh_override):
         raise ValueError("config cliente H1")
     allowed = {
         "origin", "family", "identity", "zone", "max_tar", "max_patch",
@@ -114,6 +118,11 @@ def load(path, mode):
             max_tar=max_tar, now=lambda: dt.datetime.now(dt.timezone.utc),
         )
         values["authorize_full"] = authority.authorize_full
+    return values, codec, mode, ssh_override
+
+
+def load(path, mode):
+    values, codec, _, _ = _load_values(path, allow_cron_fields=False)
     return H1Settings(mode=mode, codec=codec, **values)
 
 
@@ -555,3 +564,59 @@ def prune_local(settings, retire_authority):
                     sync_directory(source.parent)
                     with db:
                         db.execute("UPDATE confirmed SET status='RETIRED' WHERE date=?", (row["date"],))
+
+
+def load_cron_config(path):
+    """Load an opt-in operator H1 cron config from .<home>-h1/config.json."""
+    values, codec, mode, ssh_override = _load_values(path, allow_cron_fields=True)
+    return H1Settings(mode=mode, codec=codec, **values), ssh_override
+
+
+def adopt_local_base(settings, date):
+    """Operator-only migration adopting an existing local tar confirmed ACK on receiver."""
+    budget = Budget.start(settings.budget, settings.clock)
+    home = settings.home.resolve(strict=True)
+    state = home.parent / f".{home.name}-h1"
+    out = settings.out_dir.resolve()
+    if out.is_relative_to(state) or state.is_relative_to(out):
+        raise Fault("DRIFT")
+    source = out / f"hermes-backup-{date}.tar"
+    if not _regular(source):
+        raise Fault("BASE")
+    with exclusive(home.parent / f".{home.name}-backup.lock", budget.left):
+        state.mkdir(mode=0o700, exist_ok=True)
+        if state.resolve(strict=True) != state:
+            raise Fault("DRIFT")
+        sync_directory(state.parent)
+        journal = state / "sender.sqlite3"
+        if os.path.lexists(journal) and not _regular(journal):
+            raise Fault("DRIFT")
+        with source.open("rb") as handle:
+            size, sha = measure(handle, budget, settings.h1.max_tar)
+        with contextlib.closing(sqlite3.connect(journal, timeout=0)) as db:
+            ledger = Ledger(db, _identity(settings, budget))
+            if ledger.data["pending"] is not None:
+                raise Fault("HOLD")
+            if ledger.data["base"] is not None:
+                base = ledger.data["base"]
+                if base["date"] == date and base["sha"] == sha and base["size"] == size:
+                    if _query(settings, base, budget) != "ACK":
+                        raise Fault("BASE")
+                    return Snapshot(date, sha, size)
+                raise Fault("HOLD")
+            if _query(settings, {"date": date, "sha": sha}, budget) != "ACK":
+                raise Fault("BASE")
+            token = uuid.uuid4().hex
+            folder = state / "frozen" / token
+            folder.mkdir(parents=True, mode=0o700, exist_ok=False)
+            frozen = folder / "archive.tar"
+            os.link(source, frozen)
+            sync_directory(folder)
+            record = {
+                "date": date, "started": settings.h1.now().isoformat(),
+                "mode": "FULL", "token": token, "status": "FROZEN",
+                "size": size, "sha": sha, "base": None,
+            }
+            ledger.data["base"] = record
+            ledger.save(confirmed=record)
+            return Snapshot(date, sha, size)

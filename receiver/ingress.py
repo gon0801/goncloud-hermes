@@ -459,3 +459,50 @@ def serve(config, command, read, write):
     except OSError:
         pass
     return 1
+
+
+def adopt_existing(config, *, allow_legacy=False):
+    """Operator-only one-time migration adopting pre-H1 archives already in consume."""
+    budget = Budget.start(config.seconds)
+    names = re.compile(re.escape(config.family) + r"-backup-([0-9]{8})\.tar$", re.I)
+    adopted = []
+    with locked_store(config, budget) as store:
+        if store.db.execute(
+            "SELECT 1 FROM archives WHERE state IN ('INTENT','PREPARED','RETIRING')"
+        ).fetchone():
+            raise Fault("HOLD")
+        existing_rows = {row["date"] for row in store.db.execute("SELECT date FROM archives")}
+        candidates = []
+        for path in sorted(config.consume.iterdir(), key=lambda p: p.name):
+            budget.left()
+            found = names.fullmatch(path.name)
+            if not found:
+                continue
+            date = found[1]
+            if path != store.final(date) or path.name != store.final(date).name:
+                raise Fault("DRIFT")
+            if date not in existing_rows:
+                candidates.append((date, path))
+        for date, path in candidates:
+            token = uuid.uuid4().hex
+            work = config.private / f"adopt-{token}"
+            work.mkdir(mode=0o700)
+            try:
+                with _open_tar(path) as handle:
+                    size, sha = measure(handle, budget, config.max_tar)
+                    handle.seek(0)
+                    validate(
+                        handle, size, work, config.rules, date, config.zone, budget,
+                        allow_legacy=allow_legacy,
+                    )
+                with store.db:
+                    store.db.execute(
+                        "INSERT INTO archives VALUES (?, ?, ?, 'FULL', '', '', 0, ?, 'COMMITTED')",
+                        (date, sha, size, token),
+                    )
+                sync_directory(config.private)
+                adopted.append(Snapshot(date, sha, size))
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+        store.reconcile()
+    return tuple(adopted)

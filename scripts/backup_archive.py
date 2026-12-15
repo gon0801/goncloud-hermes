@@ -27,9 +27,9 @@ class ArchiveRules:
     required: frozenset[str] = REQUIRED
     profile_prefix: str = "home/profiles/"
     roots: tuple[str, ...] = ("home", "user")
-    max_members: int = 40_000
-    max_manifest: int = 12 << 20
-    max_database: int = 256 << 20
+    max_members: int = 100_000
+    max_manifest: int = 24 << 20
+    max_database: int = 512 << 20
 
 
 def unique_json(pairs):
@@ -49,7 +49,7 @@ def _read(handle, size, budget):
     return data
 
 
-def _name(name, rules):
+def _name(name, rules, *, allow_legacy=False):
     if name == "manifest.json":
         return
     parts = name.split("/")
@@ -62,7 +62,7 @@ def _name(name, rules):
             or DOS_DEVICE.fullmatch(part.partition(".")[0].rstrip())
         ):
             raise Fault("ARCHIVE")
-    if parts[-1].lower().endswith(("-wal", "-shm", "-journal")):
+    if not allow_legacy and parts[-1].lower().endswith(("-wal", "-shm", "-journal")):
         raise Fault("ARCHIVE")
 
 
@@ -120,14 +120,16 @@ def _member(handle, info, scratch, rules, budget):
     return (info.size, digest.hexdigest(), is_db)
 
 
-def _manifest(data, inventory, rules, requested_date, zone):
+def _manifest(data, inventory, rules, requested_date, zone, *, allow_legacy=False):
     manifest = json.loads(data, object_pairs_hook=unique_json)
     if type(manifest["format"]) is not int or manifest["format"] != 1:
         raise Fault("ARCHIVE")
     created = dt.datetime.fromisoformat(manifest["created"])
     if created.utcoffset() != dt.timedelta(0) or created.astimezone(zone).strftime("%Y%m%d") != requested_date:
         raise Fault("ARCHIVE")
-    if manifest["unreadable"] != [] or not isinstance(manifest["skipped"], list):
+    if not isinstance(manifest["unreadable"], list) or not isinstance(manifest["skipped"], list):
+        raise Fault("ARCHIVE")
+    if not allow_legacy and manifest["unreadable"] != []:
         raise Fault("ARCHIVE")
     if not isinstance(manifest["files"], list) or len(manifest["files"]) != len(inventory):
         raise Fault("ARCHIVE")
@@ -146,13 +148,13 @@ def _manifest(data, inventory, rules, requested_date, zone):
         raise Fault("ARCHIVE")
     for name in records:
         if rules.profile_prefix and name.startswith(rules.profile_prefix):
-            profile, _, _ = name[len(rules.profile_prefix):].partition("/")
-            if profile and not profile.startswith("."):
+            profile, sep, _ = name[len(rules.profile_prefix):].partition("/")
+            if sep and profile and not profile.startswith("."):
                 if f"{rules.profile_prefix}{profile}/config.yaml" not in records:
                     raise Fault("ARCHIVE")
 
 
-def validate(handle, size, scratch, rules, date, zone, budget):
+def validate(handle, size, scratch, rules, date, zone, budget, *, allow_legacy=False):
     """Handle is the pinned archive that was measured, positioned at byte zero."""
     inventory = {}
     files = set()
@@ -180,7 +182,7 @@ def validate(handle, size, scratch, rules, date, zone, budget):
                 raise Fault("ARCHIVE")
             name = override or info.name
             override = None
-            _name(name, rules)
+            _name(name, rules, allow_legacy=allow_legacy)
             key = name.casefold()
             parents = [name[:index] for index, char in enumerate(name) if char == "/"]
             if key in files or key in directories:
@@ -199,7 +201,7 @@ def validate(handle, size, scratch, rules, date, zone, budget):
             else:
                 inventory[name] = _member(handle, info, scratch, rules, budget)
             _padding(handle, info.size, budget)
-        _manifest(manifest, inventory, rules, date, zone)
+        _manifest(manifest, inventory, rules, date, zone, allow_legacy=allow_legacy)
         budget.left()
     except (ValueError, TypeError, KeyError, OverflowError, tarfile.TarError, RecursionError):
         raise Fault("ARCHIVE") from None
