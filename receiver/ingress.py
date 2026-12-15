@@ -296,7 +296,7 @@ class Store:
             now = self.config.now()
             if now.utcoffset() != dt.timedelta(0):
                 raise Fault("IO")
-            age = (now.date() - day(request.date)).days
+            age = (now.astimezone(self.config.zone).date() - day(request.date)).days
             if not 0 <= age <= 1:
                 raise Fault("DATE")
         if request.size > self.config.max_tar or request.patch_size > self.config.max_patch:

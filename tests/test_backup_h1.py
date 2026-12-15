@@ -915,3 +915,36 @@ class DistributedAcceptanceTest(unittest.TestCase):
         self.assertIsNotNone(parsed.h1)
         self.assertEqual(parsed.h1.mode, "DELTA")
         self.assertEqual(parsed.ssh, ("/opt/git/ssh",))
+
+    def test_receiver_date_window_uses_configured_timezone(self):
+        # 2026-12-16 17:00 PST == 2026-12-17 01:00 UTC: 20261215 tiene 1 dia en PST y 2 en UTC.
+        pst = dt.timezone(dt.timedelta(hours=-8))
+        now_utc = dt.datetime(2026, 12, 17, 1, 0, tzinfo=dt.timezone.utc)
+        src_root = self.root / "tz_src"
+        home, user = make_install(src_root)
+        from backup_support import make_receiver
+        from receiver.ingress import Config, serve
+        rec = make_receiver(src_root)
+        cfg = settings(home, user, src_root, rec, today=dt.date(2026, 12, 15))
+        self.assertEqual(run_main(cfg), (0, ""))
+        tar_path = cfg.out_dir / "hermes-backup-20261215.tar"
+        body = tar_path.read_bytes()
+        sha = hashlib.sha256(body).hexdigest()
+
+        consume = (self.root / "tz_consume").resolve()
+        private = (self.root / "tz_private").resolve()
+        consume.mkdir()
+        private.mkdir(mode=0o700)
+        rcfg = Config(
+            "lab-origin", "hermes", consume, private, pst, lambda: now_utc,
+            process_only_lab=True,
+        )
+        out = bytearray()
+        pos = [0]
+        def read(n):
+            chunk = body[pos[0]:pos[0] + n]
+            pos[0] += len(chunk)
+            return chunk
+        rc = serve(rcfg, f"H1 FULL 20261215 {sha} {len(body)}", read, out.extend)
+        self.assertEqual(rc, 0, out.decode("ascii", "replace"))
+        self.assertIn(f"ACK 20261215 {sha}".encode("ascii"), bytes(out))
