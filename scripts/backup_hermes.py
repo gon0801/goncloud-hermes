@@ -586,7 +586,7 @@ def require_capture(files):
         raise BackupError("home/kanban.db no es una base SQLite")
 
 
-def write_archive(selection, destination, meta, work, deadline):
+def write_archive(selection, destination, meta, work, deadline, *, check_capture=require_capture):
     """Write the archive atomically and return its manifest.
 
     Uncompressed ("w", not "w:gz"): restic copies this folder to the cloud and
@@ -639,7 +639,7 @@ def write_archive(selection, destination, meta, work, deadline):
                     }
                 )
             require_readable(selection)
-            require_capture(files)
+            check_capture(files)
             manifest = {
                 **meta,
                 "files": files,
@@ -782,10 +782,10 @@ def run(settings):
         settings.clock() + settings.budget, settings.budget, settings.clock
     )
     home = settings.home.resolve(strict=True)
-    lock = home.parent / f".{home.name}-backup.lock"
+    lock = backup_incremental.lock_path(home)
     try:
         with exclusive(lock, deadline.left):
-            state = home.parent / f".{home.name}-h1"
+            state = backup_incremental.state_dir(home)
             if settings.h1 is not None:
                 backup_incremental.run(settings, state, capture, deadline)
                 return
@@ -884,7 +884,7 @@ def parse_settings(argv):
     if args.h1_mode:
         h1_settings = backup_incremental.load(args.h1_config, args.h1_mode)
     else:
-        cron_cfg = home.parent / f".{home.name}-h1" / "config.json"
+        cron_cfg = backup_incremental.state_dir(home) / "config.json"
         if cron_cfg.is_file():
             h1_settings, ssh_override = backup_incremental.load_cron_config(cron_cfg)
             if ssh_override:

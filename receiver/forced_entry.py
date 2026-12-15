@@ -16,7 +16,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from backup_archive import unique_json
+from backup_archive import rules_for_family, unique_json
 from backup_h1 import DEFAULT_MAX_TAR, build_codec
 from backup_storage import CoverageDirectory, validate_consumers
 from receiver.ingress import Config, serve
@@ -80,7 +80,7 @@ def load_config(path):
         values["protect"] = authority.protect_ingress
     # Recovery from process death alone is intentionally confined to the lab
     # adapter, which passes an in-process Config. JSON is for real ingress.
-    return Config(now=now, **values)
+    return Config(now=now, rules=rules_for_family(values["family"]), **values)
 
 
 def _binary_streams():
