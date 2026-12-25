@@ -1,0 +1,730 @@
+diff --git a/apps/shared/src/gateway-contract.generated.ts b/apps/shared/src/gateway-contract.generated.ts
+index 57a5f6d6774588963334c22dccc5a7101a80b7ed..b9d6049831ffb85790f7bf8ca103e5b156315a12 100644
+--- a/apps/shared/src/gateway-contract.generated.ts
++++ b/apps/shared/src/gateway-contract.generated.ts
+@@ -4633,15 +4633,19 @@ export interface SessionMutateResult {
+   revision?: number | null
+   [key: string]: unknown
+ }
+-/** Exactly one of ``filters`` (``SessionDB.prune_sessions`` keyword filters, as ``hermes sessions prune`` builds them) or ``never_active_days`` (``--never-active``). */
++/** Exactly one selection: filters, never-active age, selected ids or empty rows. */
+ export interface SessionPruneParams {
+   filters?: Record<string, unknown> | null
+   never_active_days?: number | null
++  ids?: string[] | null
++  empty?: boolean | null
+ }
+ export interface SessionPruneResult {
+   deleted: number
+   routing_deleted?: number | null
+   skipped?: number | null
++  skipped_open?: number | null
++  skipped_active?: string[] | null
+ }
+ export interface CommandObserveParams {
+   session_id: string
+diff --git a/apps/shared/src/gateway-contract.openrpc.json b/apps/shared/src/gateway-contract.openrpc.json
+index 0e7e02c8a98f70f44c1d9dd16eb6e46ca23003b4..401ea480f01264a710d38ebc24b07abb5ab9887d 100644
+--- a/apps/shared/src/gateway-contract.openrpc.json
++++ b/apps/shared/src/gateway-contract.openrpc.json
+@@ -38126,7 +38126,7 @@
+       },
+       "SessionPruneParams": {
+         "additionalProperties": false,
+-        "description": "Exactly one of ``filters`` (``SessionDB.prune_sessions`` keyword filters, as\n``hermes sessions prune`` builds them) or ``never_active_days`` (``--never-active``).",
++        "description": "Exactly one selection: filters, never-active age, selected ids or empty rows.",
+         "properties": {
+           "filters": {
+             "anyOf": [
+@@ -38152,6 +38152,33 @@
+             ],
+             "default": null,
+             "title": "Never Active Days"
++          },
++          "ids": {
++            "anyOf": [
++              {
++                "items": {
++                  "type": "string"
++                },
++                "type": "array"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "default": null,
++            "title": "Ids"
++          },
++          "empty": {
++            "anyOf": [
++              {
++                "type": "boolean"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "default": null,
++            "title": "Empty"
+           }
+         },
+         "title": "SessionPruneParams",
+@@ -38187,6 +38214,33 @@
+             ],
+             "default": null,
+             "title": "Skipped"
++          },
++          "skipped_open": {
++            "anyOf": [
++              {
++                "type": "integer"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "default": null,
++            "title": "Skipped Open"
++          },
++          "skipped_active": {
++            "anyOf": [
++              {
++                "items": {
++                  "type": "string"
++                },
++                "type": "array"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "default": null,
++            "title": "Skipped Active"
+           }
+         },
+         "required": [
+diff --git a/gateway/session_prune.py b/gateway/session_prune.py
+index 5b4c0f8d1e168b448260ac3ddad77cfd686d4abb..9829308679a37974666fe7a36e5d838348c10e02 100644
+--- a/gateway/session_prune.py
++++ b/gateway/session_prune.py
+@@ -30,32 +30,50 @@ async def prune(connection, ref, params):
+     if actor.profile_id != authority.profile_id:
+         raise RuntimeStoreError('profile_mismatch')
+     never_active = params.get('never_active_days')
+-    if ('filters' in params) == (never_active is not None) or (
++    selectors = sum(name in params for name in ('filters', 'never_active_days', 'ids', 'empty'))
++    ids = params.get('ids')
++    empty = params.get('empty', False)
++    if selectors != 1 or ('ids' in params and (not isinstance(ids, list) or len(ids) > 500
++            or any(not isinstance(sid, str) or not sid for sid in ids))) or (
++            'empty' in params and empty is not True) or (
++            'never_active_days' in params and never_active is None) or (
+             never_active is not None and (isinstance(never_active, bool) or not isinstance(never_active, (int, float))
+                                           or never_active < 0)):
+         raise RuntimeStoreError('invalid_params')
+     filters = _filters(params['filters']) if 'filters' in params else None
+     authority._require_admission_open()
+     from gateway.session_runtime_workers import track_mutation
+-    task = track_mutation(authority, _apply(authority, filters, never_active))
++    task = track_mutation(authority, _apply(authority, filters, never_active, ids=ids, empty=empty))
+     return await asyncio.shield(task)
+ 
+ 
+-async def _apply(authority, filters, never_active):
++async def _apply(authority, filters, never_active, *, ids=None, empty=False):
+     from hermes_constants import get_hermes_home
+     from gateway.session_mutations import retire_live_sessions
+     # Same transcript dir the CLI's local prune unlinks under (dispatch runs in the owner's scope).
+     sessions_dir = Path(get_hermes_home()) / 'sessions'
+     deleted_ids = []
+-    if filters is None:
++    if ids is not None:
++        skipped = []
++        deleted = await asyncio.to_thread(
++            authority.db.delete_sessions, ids, sessions_dir=sessions_dir,
++            exclude_active_write_guards=True, skipped_ids=skipped,
++            include_compression_chain=True, deleted_ids=deleted_ids)
++        result = {'deleted': deleted, 'skipped_active': skipped}
++    elif empty:
++        deleted = await asyncio.to_thread(authority.db.delete_empty_sessions,
++            sessions_dir=sessions_dir, deleted_ids=deleted_ids)
++        result = {'deleted': deleted}
++    elif filters is None:
+         deleted, routing, skipped = await asyncio.to_thread(
+             authority.db.prune_never_active_keyed_sessions, older_than_days=float(never_active),
+             sessions_dir=sessions_dir, deleted_ids=deleted_ids)
+         result = {'deleted': deleted, 'routing_deleted': routing, 'skipped': skipped}
+     else:
++        skipped_open = await asyncio.to_thread(authority.db.count_open_prune_matches, **filters)
+         deleted = await asyncio.to_thread(
+             authority.db.prune_sessions, sessions_dir=sessions_dir, exclude_active_write_guards=True,
+             deleted_ids=deleted_ids, **filters)
+-        result = {'deleted': deleted}
++        result = {'deleted': deleted, 'skipped_open': skipped_open}
+     retire_live_sessions(authority, deleted_ids)
+     return result
+diff --git a/hermes_cli/web_models.py b/hermes_cli/web_models.py
+index 7134d8962c27b115485c4e70ab023c4a75aa784e..9cf745ac1740aae08c511bc832963258e82660bd 100644
+--- a/hermes_cli/web_models.py
++++ b/hermes_cli/web_models.py
+@@ -311,6 +311,7 @@ class SessionPrune(BaseModel):
+     min_tool_calls: Optional[int] = None
+     max_tool_calls: Optional[int] = None
+     include_archived: bool = False
++    archived_only: bool = False
+     dry_run: bool = False
+ 
+ class CronJobCreate(BaseModel):
+diff --git a/hermes_cli/web_routers/sessions.py b/hermes_cli/web_routers/sessions.py
+index d6a5cb947a14855c260754307bcf7698fe520da2..dbf1b6ebc7b7b72f1eebabb01161328867dd6761 100644
+--- a/hermes_cli/web_routers/sessions.py
++++ b/hermes_cli/web_routers/sessions.py
+@@ -74,9 +74,8 @@ _PRUNE_NUM_FILTERS = (
+ _PRUNE_ROW_KEYS = ("id", "source", "title", "model", "started_at", "last_active", "message_count")
+ 
+ 
+-def _prune_sessions(body: SessionPrune):
+-    """Delete ended sessions matching filters (mirrors `hermes sessions prune`)."""
+-    from hermes_cli.config import get_hermes_home
++def _prune_filters(body: SessionPrune):
++    """One selection contract for preview, offline pruning and the live owner."""
+     has_window = body.started_before is not None or body.started_after is not None
+     if body.older_than_days is not None and body.older_than_days < 1 and not has_window:
+         raise HTTPException(status_code=400, detail="older_than_days must be >= 1")
+@@ -88,15 +87,21 @@ def _prune_sessions(body: SessionPrune):
+     effective_older_than = body.older_than_days
+     if has_window or (attr_filters_set and "older_than_days" not in body.model_fields_set):
+         effective_older_than = None
++    return {
++        "older_than_days": effective_older_than, "started_before": body.started_before,
++        "started_after": body.started_after,
++        "archived": True if body.archived_only else None if body.include_archived else False,
++        **{f: (getattr(body, f) or None) for f in _PRUNE_STR_FILTERS},
++        **{f: getattr(body, f) for f in _PRUNE_NUM_FILTERS}}
++
++
++def _prune_sessions(body: SessionPrune):
++    """Delete ended sessions matching filters (mirrors `hermes sessions prune`)."""
++    from hermes_cli.config import get_hermes_home
++    filters = _prune_filters(body)
+     profile_home = _cron_profile_home(body.profile)[1] if body.profile else get_hermes_home()
+     db = _open_session_db_for_profile(body.profile, read_only=body.dry_run)
+     try:
+-        filters = {
+-            "older_than_days": effective_older_than, "started_before": body.started_before,
+-            "started_after": body.started_after,
+-            "archived": None if body.include_archived else False,
+-            **{f: (getattr(body, f) or None) for f in _PRUNE_STR_FILTERS},
+-            **{f: getattr(body, f) for f in _PRUNE_NUM_FILTERS}}
+         skipped_open = db.count_open_prune_matches(**filters)
+         if body.dry_run:
+             # Same whole-lineage selection prune_sessions applies, so the preview lists what it deletes.
+@@ -464,7 +469,7 @@ async def search_sessions(
+ 
+ 
+ @manage_router.post("/api/sessions/bulk-delete")
+-async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
++async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions, request: Request):
+     """Delete every session in ``body.ids`` in one transaction (POST: many
+     clients refuse a DELETE body).
+ 
+@@ -482,11 +487,15 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
+     if len(body.ids) > 500:
+         raise HTTPException(status_code=400, detail="ids must contain at most 500 entries")
+     profile = destructive_profile(body.profile, "POST /api/sessions/bulk-delete")
+-    skipped: list[str] = []  # rows a live turn/compression still owns; the UI must keep them listed
+-    deleted = await asyncio.to_thread(_with_db, profile, lambda db: db.delete_sessions(
+-        body.ids, exclude_active_write_guards=True, skipped_ids=skipped,
+-        include_compression_chain=True), read_only=False)
+-    return {"ok": True, "deleted": deleted, "skipped_active": skipped}
++    from hermes_cli.web_server_sessions import _maintain_sessions_request
++    def offline():
++        skipped: list[str] = []
++        deleted = _with_db(profile, lambda db: db.delete_sessions(
++            body.ids, exclude_active_write_guards=True, skipped_ids=skipped,
++            include_compression_chain=True), read_only=False)
++        return {"deleted": deleted, "skipped_active": skipped}
++    result = await _maintain_sessions_request(request, profile, {'ids': body.ids}, offline)
++    return {"ok": True, **result}
+ 
+ 
+ @manage_router.post("/api/sessions/import")
+@@ -517,7 +526,7 @@ async def count_empty_sessions_endpoint(profile: Optional[str] = None):
+ 
+ 
+ @manage_router.delete("/api/sessions/empty")
+-async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
++async def delete_empty_sessions_endpoint(request: Request, profile: Optional[str] = None):
+     """Delete every empty, ended, non-archived session in one transaction.
+ 
+     "Empty" means NO ``messages`` rows at all — a rewound/compacted chat reads
+@@ -529,10 +538,13 @@ async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
+     parents are orphaned, not cascade-deleted. See #95868.
+     """
+     profile = destructive_profile(profile, "DELETE /api/sessions/empty")
+-    deleted = await asyncio.to_thread(
+-        _with_db, profile,
+-        lambda db: db.delete_empty_sessions(sessions_dir=_session_files_dir(profile)), read_only=False)
+-    return {"ok": True, "deleted": deleted}
++    from hermes_cli.web_server_sessions import _maintain_sessions_request
++    def offline():
++        deleted = _with_db(profile,
++            lambda db: db.delete_empty_sessions(sessions_dir=_session_files_dir(profile)), read_only=False)
++        return {"deleted": deleted}
++    result = await _maintain_sessions_request(request, profile, {'empty': True}, offline)
++    return {"ok": True, **result}
+ 
+ 
+ @manage_router.get("/api/sessions/stats")
+@@ -975,7 +987,7 @@ async def export_session_endpoint(session_id: str, profile: Optional[str] = None
+ 
+ 
+ @manage_router.post("/api/sessions/prune")
+-async def prune_sessions_endpoint(body: SessionPrune):
++async def prune_sessions_endpoint(body: SessionPrune, request: Request):
+     """Delete ended sessions matching filters without blocking the event loop."""
+     if body.dry_run:
+         return await asyncio.to_thread(_prune_sessions, body)
+@@ -983,5 +995,9 @@ async def prune_sessions_endpoint(body: SessionPrune):
+     # keeps working unnamed (it is the preview the confirm dialog reads).
+     body = body.model_copy(update={
+         "profile": destructive_profile(body.profile, "POST /api/sessions/prune")})
+-    from hermes_cli.web_server_sessions import _with_session_maintenance
+-    return await asyncio.to_thread(_with_session_maintenance, body.profile, _prune_sessions, body)
++    from hermes_cli.web_server_sessions import _maintain_sessions_request
++    result = await _maintain_sessions_request(request, body.profile,
++        {'filters': _prune_filters(body)}, _prune_sessions, body)
++    if 'removed' in result:
++        return result
++    return {'ok': True, 'removed': result['deleted'], 'skipped_open': result['skipped_open']}
+diff --git a/hermes_cli/web_server_sessions.py b/hermes_cli/web_server_sessions.py
+index 5d2d82cb97003fc87116dd115a821538a845194d..bdf25209e4f63c0c63648d8e49ab266bd394c885 100644
+--- a/hermes_cli/web_server_sessions.py
++++ b/hermes_cli/web_server_sessions.py
+@@ -207,6 +207,15 @@ async def _mutate_via_gateway_owner(profile, actor, params):
+     row's stored owner, so a cold row owned by a dashboard account only takes
+     the mutation when the forward acts as that account.
+     """
++    call = {key: params[key] for key in
++            ('session_id', 'request_id', 'expected_revision', 'operation', 'payload') if key in params}
++    if params.get('expected_generation') is not None:
++        call['expected_generation'] = params['expected_generation']
++    return await _call_gateway_owner(profile, actor, 'session.mutate', call)
++
++
++async def _call_gateway_owner(profile, actor, method, params):
++    """Call the selected profile's owner; a lost transport never permits an offline write."""
+     from fastapi import HTTPException
+     from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError, connect_gateway
+     from hermes_cli.gateway_runtime import discover_gateway_endpoint
+@@ -226,20 +235,16 @@ async def _mutate_via_gateway_owner(profile, actor, params):
+         # identified as this profile's owner, never on the dashboard launch home's.
+         from dataclasses import replace
+         endpoint = replace(endpoint, control_home=str(home.expanduser().resolve()))
+-    call = {key: params[key] for key in
+-            ('session_id', 'request_id', 'expected_revision', 'operation', 'payload') if key in params}
+-    if params.get('expected_generation') is not None:
+-        call['expected_generation'] = params['expected_generation']
+     try:
+         async with connect_gateway(endpoint=endpoint, subject=actor.subject) as client:
+-            return await client.rpc('session.mutate', **call)
++            return await client.rpc(method, **params)
+     except GatewayRPCError:
+         # The owner's own refusal frame: a verdict the caller maps to the direct path's status.
+         raise
+     except (GatewayClientError, DiscoveryError, OSError, TimeoutError) as exc:
+         # Transport, not a verdict: a refused WebSocket dial (wrapped as GatewayClientError), a
+         # control socket that refuses the mint after a restart (DiscoveryError), a raw socket error
+-        # or a timeout. Retrying is safe because the request reuses its request_id.
++        # or a timeout. Keep the failure visible; never open a competing offline writer.
+         raise HTTPException(status_code=503, detail='owner_unreachable') from exc
+ 
+ 
+@@ -302,6 +307,29 @@ async def _mutate_session_request(request, profile, session_id, *, request_id,
+         raise HTTPException(status_code=503, detail='storage_unavailable') from exc
+ 
+ 
++async def _maintain_sessions_request(request, profile, params, offline, *args):
++    """The private owner channel coordinates batch writes; only an ownerless home is offline."""
++    import sqlite3
++    from fastapi import HTTPException
++    from hermes_cli.gateway_client import GatewayClientError
++    from hermes_state_runtime import RuntimeStoreError
++
++    authority, actor = _session_mutation_context(request, profile)
++    try:
++        result = await _call_gateway_owner(profile, actor, 'session.prune', params)
++        if result is not None:
++            return result
++        if authority is not None:
++            raise HTTPException(status_code=503, detail='owner_unreachable')
++        return await asyncio.to_thread(_with_session_maintenance, profile, offline, *args)
++    except RuntimeStoreError as exc:
++        raise HTTPException(status_code=_MUTATION_REFUSAL_STATUS.get(exc.reason, 409), detail=exc.reason) from exc
++    except GatewayClientError as exc:
++        raise HTTPException(status_code=_MUTATION_REFUSAL_STATUS.get(str(exc), 409), detail=str(exc)) from exc
++    except sqlite3.Error as exc:
++        raise HTTPException(status_code=503, detail='storage_unavailable') from exc
++
++
+ def _with_session_maintenance(profile, operation, *args):
+     """Offline bulk actions reserve the exact owner lock through final DB close."""
+     from fastapi import HTTPException
+@@ -315,7 +343,7 @@ def _with_session_maintenance(profile, operation, *args):
+             return operation(*args)
+     except OwnershipConflict as exc:
+         # uvicorn runs at log_level=warning, so a handled 4xx leaves no server-side trace and the
+-        # refusal reads as a UI bug (#138915). Bulk store maintenance has no owner verb: name it.
++        # refusal reads as a UI bug (#138915). Name the reservation refusal without weakening ownership.
+         _log.warning('session write refused for %s: %s', home, exc)
+         raise HTTPException(status_code=409, detail=str(exc)) from exc
+ 
+diff --git a/hermes_state_sessions.py b/hermes_state_sessions.py
+index a072ea5eec5bb9c74491052676e004c16eb2451a..7a6cf3319be8cc91a9c437a8ef5da98195604165 100644
+--- a/hermes_state_sessions.py
++++ b/hermes_state_sessions.py
+@@ -1852,7 +1852,7 @@ class SessionSessionsMixin:
+     def delete_sessions(
+         self, session_ids: list[str], sessions_dir: Optional[Path] = None,
+         exclude_active_write_guards: bool = False, skipped_ids: Optional[list[str]] = None,
+-        include_compression_chain: bool = False,
++        include_compression_chain: bool = False, deleted_ids: Optional[list[str]] = None,
+     ) -> int:
+         """Bulk delete with :meth:`delete_session` semantics per row, in ONE transaction. Unknown ids
+         are skipped (UI selection can race another tab's delete). With ``exclude_active_write_guards``, rows
+@@ -1925,9 +1925,7 @@ class SessionSessionsMixin:
+                 conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
+             self._delete_unreferenced_system_prompts(conn)
+             removed_ids.extend(expanded)
+-            # Count the ids the CALLER asked for, not the expanded chain links —
+-            # the dashboard toast should say "3 deleted" when the user selected
+-            # 3 rows, however many physical links those rows had.
++            # Count selected rows, so the dashboard toast matches the selection.
+             return len(existing)
+         count = self._execute_write(_do)
+         if count:
+@@ -1937,12 +1935,11 @@ class SessionSessionsMixin:
+         collect_retired_media(self)
+         for sid in removed_ids:
+             self._remove_session_files(sessions_dir, sid)
++        if deleted_ids is not None:
++            deleted_ids.extend(removed_ids)
+         return count
+ 
+-    # Shared by count_empty_sessions / delete_empty_sessions so badge and sweep agree. message_count
+-    # counts live rows only (rewind/compaction keep dropped turns as active = 0): NOT EXISTS is authority.
+-    # The ``NOT EXISTS`` probe is the authority; : ``message_count = 0`` stays as a cheap prefilter. Same
+-    # shape as every : other emptiness guard in this module. (#95868)
++    # Rewind and compaction keep inactive messages: the badge and sweep must check all rows.
+     _EMPTY_SESSION_WHERE = (
+         "message_count = 0 AND ended_at IS NOT NULL AND archived = 0 AND NOT EXISTS ("
+         "SELECT 1 FROM messages WHERE messages.session_id = sessions.id)"
+@@ -1952,7 +1949,9 @@ class SessionSessionsMixin:
+         """Count of empty, ended, non-archived sessions; ended_at guards a fresh session's first message."""
+         return self._read_one(f"SELECT COUNT(*) FROM sessions WHERE {self._EMPTY_SESSION_WHERE}")[0]
+ 
+-    def delete_empty_sessions(self, sessions_dir: Optional[Path] = None) -> int:
++    def delete_empty_sessions(
++        self, sessions_dir: Optional[Path] = None, deleted_ids: Optional[list[str]] = None,
++    ) -> int:
+         """Delete every empty, ended, non-archived session in one transaction, orphaning (not cascading)
+         children; transcript files are swept too."""
+         removed_ids: list[str] = []
+@@ -1960,6 +1959,7 @@ class SessionSessionsMixin:
+             session_ids = {row["id"] for row in conn.execute(
+                 f"SELECT id FROM sessions WHERE {self._EMPTY_SESSION_WHERE}"
+             ).fetchall()}
++            session_ids -= self._guarded_ids(conn, list(session_ids))
+             from hermes_state_mutation_retirement import retire_prunable
+             session_ids = retire_prunable(conn, sorted(session_ids))
+             if not session_ids:
+@@ -1981,6 +1981,8 @@ class SessionSessionsMixin:
+         collect_retired_media(self)
+         for sid in removed_ids:
+             self._remove_session_files(sessions_dir, sid)
++        if deleted_ids is not None:
++            deleted_ids.extend(removed_ids)
+         return count
+ 
+     def archive_sessions(
+diff --git a/tests/hermes_cli/test_dashboard_session_maintenance_owner.py b/tests/hermes_cli/test_dashboard_session_maintenance_owner.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f638c17e018028ccb1c61d7deee03629480c6b9b
+--- /dev/null
++++ b/tests/hermes_cli/test_dashboard_session_maintenance_owner.py
+@@ -0,0 +1,93 @@
++"""Dashboard batch deletion reaches the live owner instead of taking its lock."""
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++import time
++import os
++
++import pytest
++
++
++@pytest.mark.parametrize('action', ['prune', 'bulk', 'empty'])
++def test_dashboard_batch_maintenance_uses_live_owner(tmp_path, monkeypatch, action):
++    from fastapi.testclient import TestClient
++    from gateway.runtime_ownership import process_ownership
++    from gateway.session_authority import LiveSession, SessionAuthority
++    from gateway.session_controls import AuthorityConnection
++    from hermes_cli import gateway_client, gateway_runtime
++    from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
++    from hermes_state import SessionDB
++    from hermes_state_runtime import begin_runtime_epoch
++
++    home = tmp_path / 'work'
++    home.mkdir()
++    monkeypatch.setenv('HERMES_HOME', str(home))
++    monkeypatch.setattr('hermes_cli.web_server_cron._cron_profile_home', lambda profile: ('work', home))
++    db = SessionDB(db_path=home / 'state.db')
++    epoch = begin_runtime_epoch(db, instance_id='owner')
++    retired = []
++    runner = SimpleNamespace(_draining=False, session_store=SimpleNamespace(retire_runtime_sessions=retired.extend))
++    authority = SessionAuthority(runner, profile_id=str(home), instance_id='owner', db=db, epoch=epoch)
++    old = time.time() - 100 * 86400
++    for sid in ('old-archive', 'new-archive', 'old-normal', 'open-archive', 'empty', 'guarded-archive', 'guarded-empty'):
++        db.create_session(sid, 'cli')
++        if sid not in ('empty', 'guarded-empty'):
++            db.append_message(sid, 'user', sid)
++        if sid != 'open-archive':
++            db.end_session(sid, 'done')
++        if 'archive' in sid:
++            db.set_session_archived(sid, True)
++        if sid != 'new-archive':
++            db._execute_write(lambda conn, sid=sid: (
++                conn.execute('UPDATE sessions SET started_at=?, last_activity_at=?, ended_at=CASE WHEN ended_at IS NULL THEN NULL ELSE ? END WHERE id=?', (old, old, old, sid)),
++                conn.execute('UPDATE messages SET timestamp=? WHERE session_id=?', (old, sid))))
++    for sid in ('guarded-archive', 'guarded-empty'):
++        assert db.try_acquire_session_turn_lease(sid, f'pid={os.getpid()}:turn={sid}', ttl_seconds=300)
++    authority.sessions['old-archive'] = LiveSession(None, 'archived-route')
++
++    @asynccontextmanager
++    async def owner_socket(*_args, **_kwargs):
++        identity = {'user_id': 'local-operator', 'provider': 'local', 'profile_id': authority.profile_id,
++                    'instance_id': authority.instance_id, 'native_bootstrap': True,
++                    'capabilities': ['session:create', 'session:read', 'session:control']}
++        connection = AuthorityConnection(authority, object(), identity, operator=True)
++        async def rpc(method, **params):
++            frame = await connection.dispatch({'id': 1, 'method': method, 'params': params})
++            if 'error' in frame:
++                raise gateway_client.rpc_error(frame['error'])
++            return frame['result']
++        try:
++            yield SimpleNamespace(rpc=rpc)
++        finally:
++            await connection.close()
++
++    monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint', lambda *args, **kwargs:
++                        SimpleNamespace(endpoint=object()))
++    monkeypatch.setattr(gateway_client, 'connect_gateway', owner_socket)
++    process_ownership.reserve([home])
++    try:
++        with TestClient(app) as client:
++            client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
++            if action == 'prune':
++                response = client.post('/api/sessions/prune', json={
++                    'profile': 'work', 'older_than_days': 90, 'archived_only': True})
++                expected = ['old-archive']
++            elif action == 'bulk':
++                response = client.post('/api/sessions/bulk-delete', json={
++                    'profile': 'work', 'ids': ['old-archive', 'guarded-archive', 'missing']})
++                expected = ['old-archive']
++            else:
++                response = client.delete('/api/sessions/empty?profile=work')
++                expected = ['empty']
++            assert response.status_code == 200, response.text
++            assert response.json().get('removed', response.json().get('deleted')) == 1
++            if action == 'bulk':
++                assert response.json()['skipped_active'] == ['guarded-archive']
++            assert sorted(retired) == expected
++            for sid in expected:
++                assert db.get_session(sid) is None
++                assert sid not in authority.sessions
++            for sid in {'old-archive', 'new-archive', 'old-normal', 'open-archive', 'empty', 'guarded-archive', 'guarded-empty'} - set(expected):
++                assert db.get_session(sid) is not None
++    finally:
++        process_ownership.release(home)
++        db.close()
+diff --git a/tui_gateway/contracts/canonical.py b/tui_gateway/contracts/canonical.py
+index 3a9dd88a19decfea9d4c9307b90c5e2849a2d0a0..31246819c8401e4c840a2132a5f8a9c9c57886a6 100644
+--- a/tui_gateway/contracts/canonical.py
++++ b/tui_gateway/contracts/canonical.py
+@@ -110,17 +110,20 @@ canonical_method("session.mutate", params=SessionMutateParams, result=SessionMut
+ 
+ 
+ class SessionPruneParams(Params):
+-    """Exactly one of ``filters`` (``SessionDB.prune_sessions`` keyword filters, as
+-    ``hermes sessions prune`` builds them) or ``never_active_days`` (``--never-active``)."""
++    """Exactly one selection: filters, never-active age, selected ids or empty rows."""
+ 
+     filters: dict[str, JsonValue] | None = None
+     never_active_days: float | None = None
++    ids: list[str] | None = None
++    empty: bool | None = None
+ 
+ 
+ class SessionPruneResult(Result):
+     deleted: int
+     routing_deleted: int | None = None
+     skipped: int | None = None
++    skipped_open: int | None = None
++    skipped_active: list[str] | None = None
+ 
+ 
+ canonical_method("session.prune", params=SessionPruneParams, result=SessionPruneResult,
+diff --git a/web/src/lib/api-error.ts b/web/src/lib/api-error.ts
+index f4ddf4f303dd5489012e23f17b6487fff3371b5e..a2ddb02d1ca9b0fa98236194b6bbd5ae184867c6 100644
+--- a/web/src/lib/api-error.ts
++++ b/web/src/lib/api-error.ts
+@@ -109,3 +109,22 @@ export function errorMessage(err: unknown): string {
+   if (typeof err === "string") return err;
+   return String(err);
+ }
++
++const SESSION_ERROR_COPY: Record<string, string> = {
++  owner_unreachable: "The session's gateway could not be reached. Try again when it is available.",
++  session_busy: "This session is still in use. Wait for its current work to finish and try again.",
++  revision_conflict: "The session changed since it was loaded. Refresh the sessions and try again.",
++  stale_generation: "The session restarted since it was loaded. Refresh the sessions and try again.",
++  profile_mismatch: "This session belongs to another profile. Select its profile and try again.",
++  permission_denied: "You are not allowed to change this session.",
++  runtime_draining: "The gateway is shutting down. Try again when it is available.",
++  storage_unavailable: "The session store is unavailable. Check the Hermes service and try again.",
++  mutation_identity_required: "Refresh the dashboard before trying to change this session.",
++};
++
++export function sessionActionError(err: unknown, fallback: string): string {
++  if (!(err instanceof ApiError)) return fallback;
++  if (Object.hasOwn(SESSION_ERROR_COPY, err.message)) return SESSION_ERROR_COPY[err.message];
++  if (err.status === 0) return API_UNREACHABLE_MESSAGE;
++  return humanizeStatus(err.status);
++}
+diff --git a/web/src/lib/api.test.ts b/web/src/lib/api.test.ts
+index b829995af90d383cf52e1971e6d59e15443f9c0f..91da57c71e05994d5b07841b46bc34504b4fa731 100644
+--- a/web/src/lib/api.test.ts
++++ b/web/src/lib/api.test.ts
+@@ -360,3 +360,23 @@ describe("api.getAuthMe loopback contract", () => {
+     expect((init.headers as Headers).get(SESSION_HEADER)).toBe("loopback-token");
+   });
+ });
++
++describe("api.pruneSessions", () => {
++  it("prunes only archived sessions of the selected profile with the chosen age", async () => {
++    const fetchMock = jsonFetchMock({ ok: true, removed: 1, skipped_open: 0 });
++    vi.stubGlobal("fetch", fetchMock);
++    setManagementProfile("worker");
++
++    await api.pruneSessions(30);
++
++    expect(fetchMock).toHaveBeenCalledWith(
++      "/api/sessions/prune",
++      expect.objectContaining({
++        method: "POST",
++      }),
++    );
++    const body = fetchMock.mock.calls[0][1]?.body;
++    if (typeof body !== "string") throw new Error("Expected a JSON request body");
++    expect(JSON.parse(body)).toEqual({ older_than_days: 30, archived_only: true, profile: "worker" });
++  });
++});
+diff --git a/web/src/lib/api.ts b/web/src/lib/api.ts
+index 567891e09a00cb7885f66ef97aaac80611e2aa6c..01160d5477e138ea136e751e0400050b9bf0eef5 100644
+--- a/web/src/lib/api.ts
++++ b/web/src/lib/api.ts
+@@ -423,7 +423,6 @@ function appendSessionFilters(url: string, options: SessionQueryOptions): string
+   }
+   return appendProfileParam(next, options.profile);
+ }
+-
+ export const api = {
+   buildWsUrl,
+   getStatus: () => fetchJSON<StatusResponse>("/api/status"),
+@@ -546,6 +545,7 @@ export const api = {
+         body: JSON.stringify({
+           older_than_days,
+           source,
++          archived_only: true,
+           profile: profile || undefined,
+         }),
+       },
+diff --git a/web/src/pages/SessionsPage.tsx b/web/src/pages/SessionsPage.tsx
+index b391f1ccb08139d35fb41c1013949fefa6ab64fa..7353a99b610950a213e0c5bb8b798f794c07291c 100644
+--- a/web/src/pages/SessionsPage.tsx
++++ b/web/src/pages/SessionsPage.tsx
+@@ -83,7 +83,7 @@ import { useI18n } from "@/i18n";
+ import { usePageHeader } from "@/contexts/usePageHeader";
+ import { PluginSlot } from "@/plugins";
+ import { isDashboardEmbeddedChatEnabled } from "@/lib/dashboard-flags";
+-import { apiErrorFromResponse, errorMessage } from "@/lib/api-error";
++import { apiErrorFromResponse, errorMessage, sessionActionError } from "@/lib/api-error";
+ 
+ 
+ /** Render an FTS5 snippet with highlighted matches.
+@@ -1233,8 +1233,8 @@ export default function SessionsPage() {
+           refreshEmptyCount();
+           showToast(t.sessions.sessionDeleted, "success");
+           loadStats();
+-        } catch {
+-          showToast(t.sessions.failedToDelete, "error");
++        } catch (error) {
++          showToast(sessionActionError(error, t.sessions.failedToDelete), "error");
+           throw new Error("delete failed");
+         }
+       },
+@@ -1349,8 +1349,8 @@ export default function SessionsPage() {
+       clearSelection();
+       loadSessions(page);
+       refreshEmptyCount();
+-    } catch {
+-      showToast(t.sessions.failedToDeleteSelected, "error");
++    } catch (error) {
++      showToast(sessionActionError(error, t.sessions.failedToDeleteSelected), "error");
+     } finally {
+       setDeletingSelected(false);
+     }
+@@ -1389,8 +1389,8 @@ export default function SessionsPage() {
+       // the button hides itself.
+       loadSessions(page);
+       refreshEmptyCount();
+-    } catch {
+-      showToast(t.sessions.failedToDeleteEmpty, "error");
++    } catch (error) {
++      showToast(sessionActionError(error, t.sessions.failedToDeleteEmpty), "error");
+     } finally {
+       setDeletingEmpty(false);
+     }
+@@ -1452,9 +1452,9 @@ export default function SessionsPage() {
+   );
+ 
+   const handlePrune = useCallback(async () => {
+-    const days = parseInt(pruneDays, 10);
+-    if (!Number.isFinite(days) || days < 0) {
+-      showToast("Enter a valid number of days", "error");
++    const days = Number(pruneDays);
++    if (!Number.isSafeInteger(days) || days < 1) {
++      showToast("Enter a whole number of days greater than zero", "error");
+       return;
+     }
+     setPruning(true);
+@@ -1465,8 +1465,8 @@ export default function SessionsPage() {
+       loadSessions(0);
+       setPage(0);
+       loadStats();
+-    } catch {
+-      showToast("Failed to prune sessions", "error");
++    } catch (error) {
++      showToast(sessionActionError(error, "Failed to prune sessions"), "error");
+     } finally {
+       setPruning(false);
+     }
+@@ -1607,7 +1607,7 @@ export default function SessionsPage() {
+             <Input
+               id="prune-days"
+               type="number"
+-              min={0}
++              min={1}
+               value={pruneDays}
+               onChange={(e) => setPruneDays(e.target.value)}
+               onKeyDown={(e) => {
