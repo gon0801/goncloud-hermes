@@ -60,7 +60,7 @@
     ],
     "planear": [
       "anthropic/claude-opus-5-6 (high)",
-      "openai/gpt-6.2-astra (xhigh)",
+      "openai/gpt-6.3-astra (xhigh)",
       "kimi/k3.1-pro (max)",
       "xai/grok-4.7 (high)",
       "zai/glm-5.4 (max)",
@@ -109,7 +109,7 @@
     ],
     "adversary": [
       "anthropic/claude-opus-5-6 (high)",
-      "openai/gpt-6.2-astra (xhigh)",
+      "openai/gpt-6.3-astra (xhigh)",
       "kimi/k3.1-pro (max)",
       "xai/grok-4.7 (high)",
       "zai/glm-5.4 (max)",
