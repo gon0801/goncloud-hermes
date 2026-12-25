@@ -1,5 +1,6 @@
 import contextlib
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -926,7 +927,12 @@ class DistributedAcceptanceTest(unittest.TestCase):
         from receiver.ingress import Config, serve
         rec = make_receiver(src_root)
         cfg = settings(home, user, src_root, rec, today=dt.date(2026, 12, 15))
-        self.assertEqual(run_main(cfg), (0, ""))
+        sealed = functools.partial(
+            backup_hermes.capture,
+            created=dt.datetime(2026, 12, 15, 20, 0, tzinfo=dt.timezone.utc),
+        )
+        with mock.patch.object(backup_hermes, "capture", sealed):
+            self.assertEqual(run_main(cfg), (0, ""))
         tar_path = cfg.out_dir / "hermes-backup-20261215.tar"
         body = tar_path.read_bytes()
         sha = hashlib.sha256(body).hexdigest()
