@@ -546,6 +546,55 @@ class DirectorNativeChainTests(unittest.TestCase):
                 {"terminal": {"cwd": "elsewhere"}}, {"terminal": {"cwd": "here"}}, {}
             )
 
+    def merge_plugins(self, live, desired, before):
+        return module.merge_profile_config(
+            {"plugins": {"enabled": live, "disabled": []}},
+            {"plugins": {"enabled": desired}},
+            {"plugins": {"enabled": before}},
+        )["plugins"]
+
+    def test_plugins_hermes_enabled_by_itself_survive_the_deploy(self):
+        # The live lists of 2026-12-09, after `hermes update`.
+        bundled = ["google", "hermes-mobile-app-connector", "qqbot", "weixin"]
+        for live, owned in (
+            (["goncloud-team", *bundled], ["goncloud-team"]),
+            (
+                [
+                    "forja-queue-cap",
+                    "goncloud-team",
+                    "google",
+                    "hermes-mobile-app-connector",
+                    "jev",
+                    "jev-skill-router-mcp",
+                    "qqbot",
+                    "weixin",
+                ],
+                ["goncloud-team", "jev", "jev-skill-router-mcp", "forja-queue-cap"],
+            ),
+        ):
+            with self.subTest(live=live):
+                self.assertEqual(
+                    self.merge_plugins(live, owned, owned),
+                    {"enabled": live, "disabled": []},
+                )
+
+    def test_a_new_plugin_is_added_and_a_retired_one_leaves(self):
+        merged = self.merge_plugins(
+            ["goncloud-team", "google", "old"],
+            ["goncloud-team", "new"],
+            ["goncloud-team", "old"],
+        )
+
+        self.assertEqual(merged["enabled"], ["goncloud-team", "google", "new"])
+
+    def test_an_owned_plugin_disabled_by_hand_is_a_conflict(self):
+        with self.assertRaisesRegex(ValueError, "no longer has jev"):
+            self.merge_plugins(
+                ["goncloud-team", "google"],
+                ["goncloud-team", "jev"],
+                ["goncloud-team", "jev"],
+            )
+
     def test_reject_nonmapping_section(self):
         with self.assertRaises(ValueError):
             module.merge_owned(
