@@ -124,9 +124,9 @@ class WatcherPinsTests(unittest.TestCase):
     def test_the_watcher_says_when_a_pinned_model_leaves_the_catalogs(self):
         before = {
             "opencode-go": {"deepseek-v4-pro": {}, "kimi-k3": {}},
-            "anthropic": {},
+            "deepseek": {"deepseek-v4-pro": {}},
         }
-        now = {"opencode-go": {"kimi-k3": {}}, "anthropic": {}}
+        now = {"opencode-go": {"kimi-k3": {}}, "deepseek": {}}
         pins = {
             "deepseek-v4-pro": ["~/bin/deepseek:6"],
             "kimi-k3": ["~/bin/kimi-claude:8"],
@@ -137,11 +137,18 @@ class WatcherPinsTests(unittest.TestCase):
             [
                 {
                     "kind": "gone",
-                    "source": "opencode-go",
+                    "source": "deepseek",
                     "id": "deepseek-v4-pro",
                     "uses": ["~/bin/deepseek:6"],
                 }
             ],
+        )
+        # Its vendor still lists it: leaving only OpenCode Go is not a notice.
+        self.assertEqual(
+            model_watch.compare(
+                before, {**now, "deepseek": before["deepseek"]}, {}, pins
+            ),
+            [],
         )
 
     def test_a_pin_that_is_also_in_the_table_is_reported_once(self):

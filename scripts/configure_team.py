@@ -24,6 +24,7 @@ def routing_source_path(root: Path = ROOT) -> Path:
         return Path(override)
     return root / "model-routing.source.json"
 
+
 #: Workers route their models through the subscription router and never touch a
 #: browser or the machine; three toolsets cover their work. `connections` is
 #: the one Hermes 0.21.5 added to every profile on update (2026-10-02); the
@@ -259,6 +260,30 @@ def merge_profile_config(existing, desired, previous, *, fresh=False):
     return merged
 
 
+def merge_enabled_plugins(current, desired, previous):
+    """The live ``plugins.enabled`` with this script's own names up to date.
+
+    Hermes enables its bundled plugins in the same list (2026-12-09: google,
+    qqbot, weixin and hermes-mobile-app-connector, on every profile) and sorts
+    it. Only the names this script ships are its own: the others stay, in the
+    live order. A name it deployed before that is gone from the live list was
+    disabled by hand, a conflict like any other.
+    """
+    if not isinstance(current, list):
+        raise ValueError(
+            "Local configuration conflict: plugins.enabled is not a list; "
+            "preserve and reconcile manually"
+        )
+    removed = [name for name in desired if name in previous and name not in current]
+    if removed:
+        raise ValueError(
+            "Local configuration conflict: plugins.enabled no longer has "
+            f"{', '.join(removed)}; preserve and reconcile manually"
+        )
+    kept = [name for name in current if name in desired or name not in previous]
+    return kept + [name for name in desired if name not in kept]
+
+
 def merge_owned(existing, desired, previous, fresh=False, prefix=""):
     if not isinstance(existing, dict):
         raise ValueError(f"Non-mapping configuration section: {prefix}")
@@ -277,6 +302,10 @@ def merge_owned(existing, desired, previous, fresh=False, prefix=""):
                 before if isinstance(before, dict) else {},
                 fresh,
                 location,
+            )
+        elif location == "plugins.enabled" and not fresh and current is not MISSING:
+            result[key] = merge_enabled_plugins(
+                current, value, [] if before is MISSING else before
             )
         elif (
             fresh
@@ -627,6 +656,11 @@ DIRECTOR_SCRIPTS = (
     "hermes_autoupdate.py",
     "promote_model.py",
     "backup_hermes.py",
+    "backup_storage.py",
+    "backup_incremental.py",
+    "backup_h1.py",
+    "backup_archive.py",
+    "limpieza_pc.py",
 )
 
 
