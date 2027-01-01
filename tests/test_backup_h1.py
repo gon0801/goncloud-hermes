@@ -380,7 +380,33 @@ sys.stdout.buffer.write(f"ACK {date} {sha}\nextra\n".encode("ascii"))
         with self.assertRaisesRegex(Fault, "HOLD"):
             prune_local(config_c, lambda snap, budget: receipt(snap, budget, names[1:]))
         self.assertEqual(len(list(self.lab.consume.glob("*.tar"))), 3)
-        prune(config, receipt)
+        if os.environ.get("H1_COVERAGE_TEST"):
+            import runpy
+            from types import SimpleNamespace
+
+            main = runpy.run_path(os.environ["H1_COVERAGE_TEST"])["main"]
+            spec = SimpleNamespace(family="hermes", config_path=Path("/test config's/path"),
+                                   journal_path=self.lab.private / "journal.sqlite3")
+            authority = SimpleNamespace(retire=receipt)
+            cfg = replace(config, protect=authority.__repr__)
+            def invoke(args, **kwargs):
+                self.assertEqual(args[:4], ["/usr/sbin/runuser", "-u", "clawbackup", "--"])
+                self.assertEqual(args[-1], str(spec.config_path))
+                with mock.patch.object(sys, "argv", ["-c", args[-1]]), \
+                     mock.patch.object(sys, "path", sys.path.copy()), \
+                     mock.patch("receiver.forced_entry.load_config", return_value=cfg):
+                    exec(args[-2], {})
+                return subprocess.CompletedProcess(args, 0, "PRUNE_OK", "")
+
+            with mock.patch.dict(main.__globals__, _load_specs=lambda: [spec],
+                                 _verify_backend=lambda *args: 0), \
+                 mock.patch.object(subprocess, "run", side_effect=invoke):
+                with mock.patch.object(Path, "unlink", side_effect=InterruptedError):
+                    self.assertEqual(main([]), 1)
+                self.assertEqual(main([]), 0)
+                self.assertEqual(main([]), 0)
+        else:
+            prune(config, receipt)
         prune_local(config_c, receipt)
         self.assertEqual({item.name for item in self.lab.consume.glob("*.tar")},
                          {self.lab.final(day).name for day in (DAY_B, day_c)})
@@ -389,6 +415,13 @@ sys.stdout.buffer.write(f"ACK {date} {sha}\nextra\n".encode("ascii"))
         sha_a = hashlib.sha256(original[DAY_A]).hexdigest()
         self.assertEqual(self.entry(f"H1 QUERY {DAY_A} {sha_a}").stdout,
                          f"RETIRED {DAY_A} {sha_a}\n".encode("ascii"))
+
+        if os.environ.get("H1_COVERAGE_TEST"):
+            tomorrow = c + dt.timedelta(days=1)
+            self.lab.receiver(now=tomorrow)
+            self.assertEqual(run_main(self.lab.config(
+                "RETURN_FULL", tomorrow, authorize_full=local_authority, consumers=names
+            )), (0, ""))
 
     def test_installed_sender_can_load_h1_without_checkout_imports(self):
         sys.path.insert(0, str(ROOT / "scripts"))
