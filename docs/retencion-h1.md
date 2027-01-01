@@ -8,3 +8,5 @@ El verificador instalado fuera de git pierde las comillas de la ruta al pasar po
 | Escritura por copia | Solo receiver.ingress.prune usa bloqueo, validación y estados persistentes. Probar retención y recuperación tras interrupción con las pruebas del receptor. Si hay trabajo pendiente respetar HOLD. |
 | Reinicio, medianoche o cambio de destino | Releer fechas confirmadas en cada ejecución. Probar main con dos invocaciones y verificar que la segunda no retira nada. |
 | Instalación por servidor | Validar el original, compilar, guardar reversión y sustituir atómicamente. Ejecutar hermes-h1-coverage main en producción y verificar recuentos, integridad de las dos últimas y espacio. Ante error restaurar el ejecutable y conservar las copias. |
+
+Si hay exactamente dos COMMITTED, ejecutar también prune para resolver RETIRING. Con menos de dos conservar todo. Probar interrupción tras marcar RETIRING, reejecutar hermes-h1-coverage.main con el receptor de laboratorio, comprobar RETIRED y aceptar el siguiente respaldo. Omitir poda ante fallo de verificación.
