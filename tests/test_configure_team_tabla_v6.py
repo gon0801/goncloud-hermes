@@ -50,8 +50,8 @@ ZAI_URL = "https://api.z.ai/api/coding/paas/v4"
 KIMI_URL = "https://api.kimi.com/coding/v1"
 #: provider, extra native fields, for every model in the v10-B lanes.
 NATIVE = {
-    "claude-opus-5-5": ("anthropic", {}),
-    "claude-sonnet-5-5": ("anthropic", {}),
+    "claude-opus-5-6": ("anthropic", {}),
+    "claude-sonnet-5-6": ("anthropic", {}),
     "glm-5.4": ("zai", {"base_url": ZAI_URL}),
     "k3.1-pro": (
         "kimi-coding",
@@ -61,24 +61,24 @@ NATIVE = {
     "deepseek-v4.1-flash": ("opencode-go", {}),
     "deepseek-flash": ("deepseek", {}),
     "gpt-6.2-sol": ("openai-codex", {}),
-    "gpt-6.2-astra": ("openai-codex", {}),
+    "gpt-6.3-astra": ("openai-codex", {}),
     "gpt-6.1-terra": ("openai-codex", {}),
 }
 PREFIX = {
-    "claude-opus-5-5": "anthropic",
-    "claude-sonnet-5-5": "anthropic",
+    "claude-opus-5-6": "anthropic",
+    "claude-sonnet-5-6": "anthropic",
     "glm-5.4": "zai",
     "k3.1-pro": "kimi",
     "grok-4.7": "xai",
     "deepseek-v4.1-flash": "opencode-go",
     "deepseek-flash": "deepseek-api",
     "gpt-6.2-sol": "openai",
-    "gpt-6.2-astra": "openai",
+    "gpt-6.3-astra": "openai",
     "gpt-6.1-terra": "openai",
 }
 
 DIRIGIR = [
-    ("claude-opus-5-5", "high"),
+    ("claude-opus-5-6", "high"),
     ("gpt-6.2-sol", "medium"),
     ("k3.1-pro", "high"),
     ("grok-4.7", "high"),
@@ -87,8 +87,8 @@ DIRIGIR = [
     ("deepseek-flash", "high"),
 ]
 PLANEAR = [
-    ("claude-opus-5-5", "high"),
-    ("gpt-6.2-astra", "xhigh"),
+    ("claude-opus-5-6", "high"),
+    ("gpt-6.3-astra", "xhigh"),
     ("k3.1-pro", "max"),
     ("grok-4.7", "high"),
     ("glm-5.4", "max"),
@@ -96,7 +96,7 @@ PLANEAR = [
     ("deepseek-flash", "high"),
 ]
 OPERATIVO = [
-    ("claude-sonnet-5-5", "medium"),
+    ("claude-sonnet-5-6", "medium"),
     ("gpt-6.1-terra", "medium"),
     ("k3.1-pro", "high"),
     ("grok-4.7", "medium"),
@@ -109,7 +109,7 @@ CARRILES = {
     "dirigir-claw": DIRIGIR,
     "planear": PLANEAR,
     "codigo": [
-        ("claude-sonnet-5-5", "high"),
+        ("claude-sonnet-5-6", "high"),
         ("gpt-6.2-sol", "xhigh"),
         ("k3.1-pro", "high"),
         ("grok-4.7", "high"),
@@ -118,7 +118,7 @@ CARRILES = {
         ("deepseek-flash", "xhigh"),
     ],
     "verificar": [
-        ("claude-sonnet-5-5", "high"),
+        ("claude-sonnet-5-6", "high"),
         ("gpt-6.2-sol", "high"),
         ("k3.1-pro", "high"),
         ("grok-4.7", "high"),
@@ -247,10 +247,10 @@ class PerfilV6Tests(unittest.TestCase):
         implementer = configure_team.native_config(LIVE, "implementer")
         self.assertEqual(
             implementer["model"],
-            {"provider": "anthropic", "default": "claude-sonnet-5-5"},
+            {"provider": "anthropic", "default": "claude-sonnet-5-6"},
         )
         self.assertEqual(
-            implementer["agent"]["reasoning_overrides"]["claude-sonnet-5-5"], "high"
+            implementer["agent"]["reasoning_overrides"]["claude-sonnet-5-6"], "high"
         )
         self.assertEqual(
             implementer["agent"]["reasoning_overrides"]["deepseek-v4.1-flash"],
@@ -279,7 +279,7 @@ class PerfilV6Tests(unittest.TestCase):
         )
 
         claw = configure_team.native_config(LIVE, "claw")
-        self.assertEqual(claw["model"]["default"], "claude-opus-5-5")
+        self.assertEqual(claw["model"]["default"], "claude-opus-5-6")
         self.assertEqual(
             [(f["provider"], f["model"]) for f in claw["fallback_providers"][:2]],
             [("openai-codex", "gpt-6.2-sol"), ("kimi-coding", "k3.1-pro")],
@@ -291,10 +291,10 @@ class PerfilV6Tests(unittest.TestCase):
         claw = configure_team.native_config(LIVE, "claw")
         dirigir = configure_team.native_config(LIVE, "dirigir")
         self.assertEqual(
-            claw["agent"]["reasoning_overrides"]["claude-opus-5-5"], "high"
+            claw["agent"]["reasoning_overrides"]["claude-opus-5-6"], "high"
         )
         self.assertEqual(
-            dirigir["agent"]["reasoning_overrides"]["claude-opus-5-5"], "high"
+            dirigir["agent"]["reasoning_overrides"]["claude-opus-5-6"], "high"
         )
         self.assertEqual(claw["fallback_providers"], dirigir["fallback_providers"])
 

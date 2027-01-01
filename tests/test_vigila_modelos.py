@@ -252,7 +252,7 @@ class ConfigRealTests(unittest.TestCase):
         cambiada = copy.deepcopy(self.tabla)
         cambiada["profile_inheritance"]["default"] = "dirigir"
         nueva = claw_models.desired_claw(cambiada, self.ruteo)["agents"]["defaults"]
-        self.assertEqual(nueva["model"]["primary"], "anthropic/claude-opus-5-5")
+        self.assertEqual(nueva["model"]["primary"], "anthropic/claude-opus-5-6")
 
     def test_claw_llama_a_deepseek_por_la_segunda_cuenta(self):
         deepseek = "opencode-go-2/deepseek-v4.1-flash"
@@ -299,7 +299,7 @@ class ConfigRealTests(unittest.TestCase):
         implementer = configure_team.native_config(self.tabla, "implementer")
         self.assertEqual(
             implementer["model"],
-            {"provider": "anthropic", "default": "claude-sonnet-5-5"},
+            {"provider": "anthropic", "default": "claude-sonnet-5-6"},
         )
         self.assertEqual(
             implementer["agent"]["reasoning_overrides"]["deepseek-v4.1-flash"],
