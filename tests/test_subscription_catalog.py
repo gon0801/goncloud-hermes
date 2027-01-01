@@ -124,7 +124,7 @@ def compiled(profile):
 #: subscription per lane, simples on DeepSeek Flash alone, and every lane
 #: closed by DeepSeek on its pay-per-use API at the Go link's effort.
 _DIRIGIR = [
-    ("claude", "claude-opus-5-5", "high"),
+    ("claude", "claude-opus-5-6", "high"),
     ("codex", "gpt-6.2-sol", "medium"),
     ("kimi", "k3.1-pro", "high"),
     ("grok", "grok-4.7", "high"),
@@ -133,8 +133,8 @@ _DIRIGIR = [
     ("deepseek", "deepseek-flash", "high"),
 ]
 _PLANEAR = [
-    ("claude", "claude-opus-5-5", "high"),
-    ("codex", "gpt-6.2-astra", "xhigh"),
+    ("claude", "claude-opus-5-6", "high"),
+    ("codex", "gpt-6.3-astra", "xhigh"),
     ("kimi", "k3.1-pro", "max"),
     ("grok", "grok-4.7", "high"),
     ("opencode_zai", "glm-5.4", "max"),
@@ -142,7 +142,7 @@ _PLANEAR = [
     ("deepseek", "deepseek-flash", "high"),
 ]
 _OPERATIVO = [
-    ("claude", "claude-sonnet-5-5", "medium"),
+    ("claude", "claude-sonnet-5-6", "medium"),
     ("codex", "gpt-6.1-terra", "medium"),
     ("kimi", "k3.1-pro", "high"),
     ("grok", "grok-4.7", "medium"),
@@ -155,7 +155,7 @@ LIVE_LANES = {
     "dirigir-claw": _DIRIGIR,
     "planear": _PLANEAR,
     "codigo": [
-        ("claude", "claude-sonnet-5-5", "high"),
+        ("claude", "claude-sonnet-5-6", "high"),
         ("codex", "gpt-6.2-sol", "xhigh"),
         ("kimi", "k3.1-pro", "high"),
         ("grok", "grok-4.7", "high"),
@@ -164,7 +164,7 @@ LIVE_LANES = {
         ("deepseek", "deepseek-flash", "xhigh"),
     ],
     "verificar": [
-        ("claude", "claude-sonnet-5-5", "high"),
+        ("claude", "claude-sonnet-5-6", "high"),
         ("codex", "gpt-6.2-sol", "high"),
         ("kimi", "k3.1-pro", "high"),
         ("grok", "grok-4.7", "high"),

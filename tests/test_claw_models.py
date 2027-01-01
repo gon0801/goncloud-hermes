@@ -204,7 +204,7 @@ class RealFilesTests(unittest.TestCase):
         # DeepSeek is claw's second OpenCode Go account, then claw's own
         # deepseek provider for the API tail, also as codigo's last backups.
         implementer = desired["implementer"]
-        self.assertEqual(implementer["model"]["primary"], "anthropic/claude-sonnet-5-5")
+        self.assertEqual(implementer["model"]["primary"], "anthropic/claude-sonnet-5-6")
         self.assertEqual(
             implementer["model"]["fallbacks"][-2:],
             ["opencode-go-2/deepseek-v4.1-flash", "deepseek/deepseek-flash"],
